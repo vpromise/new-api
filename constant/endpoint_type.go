@@ -2,6 +2,8 @@ package constant
 
 import "github.com/QuantumNous/new-api/relaykit/types"
 
+const ClaudeCountTokensPath = "/v1/messages/count_tokens"
+
 // EndpointType moved to types with the conversion kit; aliases keep host
 // code compiling unchanged.
 type EndpointType = types.EndpointType

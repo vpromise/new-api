@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -17,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -164,4 +168,70 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
+}
+
+// CountClaudeTokens uses the native counting endpoint without generation or quota settlement.
+func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *types.NewAPIError) {
+	info.InitChannelMeta(c)
+	info.IsStream = false
+	if info.ChannelType != constant.ChannelTypeAnthropic || info.ApiKey == "" {
+		return 0, types.NewErrorWithStatusCode(errors.New("no native Anthropic channel with an available key"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable)
+	}
+	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
+		return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
+	}
+
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return 0, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest)
+	}
+	var body io.Reader = common.NewReplayableBodyReader(storage)
+	if info.IsModelMapped {
+		raw, err := storage.Bytes()
+		if err != nil {
+			return 0, types.NewError(err, types.ErrorCodeReadRequestBodyFailed)
+		}
+		mapped, err := ojson.SetBytes(raw, "model", info.UpstreamModelName)
+		if err != nil {
+			return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
+		}
+		replayable, closer, err := relaycommon.NewOutboundJSONBody(mapped)
+		if err != nil {
+			return 0, types.NewError(err, types.ErrorCodeConvertRequestFailed)
+		}
+		defer closer.Close()
+		body = replayable
+	}
+
+	resp, err := channel.DoApiRequest(&claude.Adaptor{}, c, info, body)
+	if err != nil {
+		return 0, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithStatusCode(http.StatusBadGateway))
+	}
+	defer service.CloseResponseBodyGracefully(resp)
+
+	const maxResponseBytes = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	var result struct {
+		InputTokens *int64            `json:"input_tokens"`
+		Error       types.ClaudeError `json:"error"`
+	}
+	if err == nil && len(raw) > maxResponseBytes {
+		err = errors.New("token count response is too large")
+	}
+	if err == nil {
+		err = common.Unmarshal(raw, &result)
+	}
+	if resp.StatusCode != http.StatusOK {
+		if err != nil || result.Error.Type == "" || result.Error.Message == "" {
+			result.Error = types.ClaudeError{
+				Type:    "api_error",
+				Message: fmt.Sprintf("upstream token count returned HTTP %d", resp.StatusCode),
+			}
+		}
+		return 0, types.WithClaudeError(result.Error, resp.StatusCode)
+	}
+	if err != nil || result.InputTokens == nil || *result.InputTokens < 0 || result.Error.Type != "" {
+		return 0, types.NewErrorWithStatusCode(errors.New("invalid upstream token count response"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
+	return *result.InputTokens, nil
 }

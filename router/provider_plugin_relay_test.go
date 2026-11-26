@@ -196,6 +196,15 @@ func (h *relayHarness) post(t *testing.T, path, body string) relayOutcome {
 
 func (h *relayHarness) send(t *testing.T, path, contentType, body string) relayOutcome {
 	t.Helper()
+	return h.sendWithHeaders(t, path, body, http.Header{
+		"Authorization":  {"Bearer " + relayTestToken},
+		"Content-Type":   {contentType},
+		"X-Client-Trace": {"trace-1"},
+	})
+}
+
+func (h *relayHarness) sendWithHeaders(t *testing.T, path, body string, headers http.Header) relayOutcome {
+	t.Helper()
 	var before model.Token
 	require.NoError(t, model.DB.First(&before, h.tokenID).Error)
 	var lastLog int
@@ -203,9 +212,7 @@ func (h *relayHarness) send(t *testing.T, path, contentType, body string) relayO
 
 	request, err := http.NewRequest(http.MethodPost, h.gateway.URL+path, strings.NewReader(body))
 	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer "+relayTestToken)
-	request.Header.Set("Content-Type", contentType)
-	request.Header.Set("X-Client-Trace", "trace-1")
+	request.Header = headers.Clone()
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
 	defer response.Body.Close()

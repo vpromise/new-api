@@ -286,9 +286,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	helper.Done(c)
 }
 
-// CountClaudeTokens implements Anthropic's token-counting utility endpoint.
-// It deliberately skips upstream generation and billing; callers use this
-// endpoint to size prompts before creating a Message.
+// CountClaudeTokens forwards Anthropic's token-counting utility endpoint.
 func CountClaudeTokens(c *gin.Context) {
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
@@ -303,14 +301,14 @@ func CountClaudeTokens(c *gin.Context) {
 	}
 
 	info := relaycommon.GenRelayInfoClaude(c, request)
-	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "api_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
-			},
+	inputTokens, apiErr := relay.CountClaudeTokens(c, info)
+	if apiErr != nil {
+		service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
+		claudeError := apiErr.ToClaudeError(common.UpstreamAddresses(c)...)
+		claudeError.Message = common.MessageWithRequestId(claudeError.Message, c.GetString(common.RequestIdKey))
+		c.JSON(apiErr.StatusCode, gin.H{
+			"type":  "error",
+			"error": claudeError,
 		})
 		return
 	}

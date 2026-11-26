@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,14 +10,124 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
+	h := newRelayHarness(t)
+	h.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(request.Body, "reject this"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"invalid beta"}}`)
+		case strings.Contains(request.Body, "invalid response"):
+			_, _ = io.WriteString(w, `{"input_tokens":-1}`)
+		default:
+			_, _ = io.WriteString(w, `{"input_tokens":137}`)
+		}
+	}
+	candidate := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+	candidate.ModelMapping = common.GetPointer(`{"` + relayTestModel + `":"claude-sonnet-4-6"}`)
+	candidate.HeaderOverride = common.GetPointer(`{"X-App":"{client_header:X-App}"}`)
+	h.install(t, candidate)
+	other := h.newChannel(constant.ChannelTypeOpenAI, "other-channel-key")
+	priority := int64(10)
+	other.Priority = &priority
+	require.NoError(t, other.Insert())
+	model.InitChannelCache()
+
+	body := `{ "model":"` + relayTestModel + `", "messages":[{"role":"user","content":"count this"}], "inference_extension":{"mode":"test"} }`
+	path := constant.ClaudeCountTokensPath + "?beta=true"
+	headers := http.Header{
+		"Content-Type":      {"application/json"},
+		"Anthropic-Beta":    {"beta-one", "beta-two"},
+		"Anthropic-Version": {"2023-06-01"},
+		"X-App":             {"cli"},
+	}
+	unauthenticated := h.sendWithHeaders(t, path, body, headers)
+	assert.Equal(t, http.StatusUnauthorized, unauthenticated.status)
+	require.Empty(t, h.upstream.captured())
+
+	headers.Set("X-Api-Key", relayTestToken)
+	outcome := h.sendWithHeaders(t, path, body, headers)
+	require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+	assert.JSONEq(t, `{"input_tokens":137}`, outcome.body)
+	assert.Zero(t, outcome.quota)
+	assert.Zero(t, outcome.log.Id)
+	sent := h.upstream.captured()
+	require.Len(t, sent, 1)
+	assert.Equal(t, http.MethodPost, sent[0].Method)
+	assert.Equal(t, path, sent[0].URL)
+	assert.Equal(t, strings.Replace(body, relayTestModel, "claude-sonnet-4-6", 1), sent[0].Body)
+	assert.Equal(t, "upstream-claude-key", sent[0].Header.Get("X-Api-Key"))
+	assert.Empty(t, sent[0].Header.Get("Authorization"))
+	assert.Equal(t, "2023-06-01", sent[0].Header.Get("Anthropic-Version"))
+	assert.Equal(t, "beta-one,beta-two", sent[0].Header.Get("Anthropic-Beta"))
+	assert.Equal(t, "cli", sent[0].Header.Get("X-App"))
+
+	rejected := h.sendWithHeaders(t, path, strings.Replace(body, "count this", "reject this", 1), headers)
+	assert.Equal(t, http.StatusBadRequest, rejected.status)
+	assert.Contains(t, rejected.body, `"type":"invalid_request_error"`)
+	assert.Contains(t, rejected.body, "invalid beta")
+	invalid := h.sendWithHeaders(t, path, strings.Replace(body, "count this", "invalid response", 1), headers)
+	assert.Equal(t, http.StatusBadGateway, invalid.status)
+}
+
+func TestClaudeBodyPassthroughRespectsChannelHeaderOverrides(t *testing.T) {
+	h := newRelayHarness(t)
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"fixture rejection"}}`)
+	}
+	candidate := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+	candidate.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	candidate.ParamOverride = common.GetPointer(`{"operations":[{"mode":"set","path":"max_tokens","value":99}]}`)
+	h.install(t, candidate)
+	body := `{ "model":"` + relayTestModel + `", "max_tokens":32, "messages":[{"role":"user","content":"hello"}], "inference_extension":true }`
+	headers := http.Header{
+		"Content-Type":     {"application/json"},
+		"X-Api-Key":        {relayTestToken},
+		"User-Agent":       {"claude-cli/fixture"},
+		"X-App":            {"cli"},
+		"X-Stainless-Lang": {"js"},
+		"X-Client-Trace":   {"internal-trace"},
+	}
+
+	baseline := h.sendWithHeaders(t, "/v1/messages", body, headers)
+	require.Equal(t, http.StatusBadRequest, baseline.status, baseline.body)
+	sent := h.upstream.captured()
+	require.NotEmpty(t, sent)
+	assert.Empty(t, sent[0].Header.Get("X-App"))
+
+	h.upstream.reset()
+	candidate.HeaderOverride = common.GetPointer(`{
+		"User-Agent":"{client_header:User-Agent}",
+		"X-App":"{client_header:X-App}",
+		"X-Stainless-Lang":"{client_header:X-Stainless-Lang}"
+	}`)
+	h.install(t, candidate)
+	outcome := h.sendWithHeaders(t, "/v1/messages", body, headers)
+	require.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
+	sent = h.upstream.captured()
+	require.NotEmpty(t, sent)
+	assert.Equal(t, body, sent[0].Body)
+	assert.Equal(t, "claude-cli/fixture", sent[0].Header.Get("User-Agent"))
+	assert.Equal(t, "cli", sent[0].Header.Get("X-App"))
+	assert.Equal(t, "js", sent[0].Header.Get("X-Stainless-Lang"))
+	assert.Equal(t, "upstream-claude-key", sent[0].Header.Get("X-Api-Key"))
+	assert.Empty(t, sent[0].Header.Get("Authorization"))
+	assert.Empty(t, sent[0].Header.Get("X-Client-Trace"))
+}
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)
