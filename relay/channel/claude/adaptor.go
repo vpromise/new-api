@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -34,7 +35,9 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
-	if request.MaxTokens != nil && *request.MaxTokens == 0 {
+	// Zero is a cache pre-warm budget on native Anthropic Messages requests.
+	nativeMessages := info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeAnthropic && info.RelayFormat == types.RelayFormatClaude
+	if !nativeMessages && request.MaxTokens != nil && *request.MaxTokens == 0 {
 		request.MaxTokens = nil
 	}
 	if err := relayconvert.ApplyClaudeThinkingModel(request, info); err != nil {

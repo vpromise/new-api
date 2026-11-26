@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +39,35 @@ func TestConvertClaudeRequestTreatsZeroMaxTokensAsUnset(t *testing.T) {
 	require.True(t, ok)
 	require.NotNil(t, converted.MaxTokens)
 	assert.Equal(t, uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(req.Model)), *converted.MaxTokens)
+}
+
+func TestConvertNativeClaudeRequestPreservesZeroMaxTokens(t *testing.T) {
+	zero := uint(0)
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic},
+	}
+	const model = "claude-opus-5-5"
+	for _, tt := range []struct {
+		name      string
+		maxTokens *uint
+		want      uint
+	}{
+		{name: "cache prewarm", maxTokens: &zero, want: 0},
+		{name: "omitted", want: uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(model))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := &dto.ClaudeRequest{Model: model, MaxTokens: tt.maxTokens}
+			out, err := (&Adaptor{}).ConvertClaudeRequest(nil, info, request)
+			require.NoError(t, err)
+			body, err := common.Marshal(out)
+			require.NoError(t, err)
+			var forwarded dto.ClaudeRequest
+			require.NoError(t, common.Unmarshal(body, &forwarded))
+			require.NotNil(t, forwarded.MaxTokens)
+			require.Equal(t, tt.want, *forwarded.MaxTokens)
+		})
+	}
 }
 
 func TestConvertClaudeRequestPreservesNativeClaudeCodeThinking(t *testing.T) {

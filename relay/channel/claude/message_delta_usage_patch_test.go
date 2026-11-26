@@ -1,12 +1,17 @@
 package claude
 
 import (
+	"fmt"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +66,39 @@ func TestShouldSkipClaudeMessageDeltaUsagePatch(t *testing.T) {
 	assert.False(t, shouldSkipClaudeMessageDeltaUsagePatch(&relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{PassThroughBodyEnabled: false}},
 	}))
+}
+
+func TestNativeClaudeStreamPreservesUpstreamCacheUsage(t *testing.T) {
+	const delta = `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`
+	for _, tt := range []struct {
+		name, split    string
+		want5m, want1h int
+	}{
+		{name: "total only"},
+		{name: "5m only", split: `,"cache_creation":{"ephemeral_5m_input_tokens":600,"ephemeral_1h_input_tokens":0}`, want5m: 600},
+		{name: "1h only", split: `,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":600}`, want1h: 600},
+		{name: "mixed", split: `,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":400}`, want5m: 200, want1h: 400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			start := fmt.Sprintf(`{"type":"message_start","message":{"id":"msg_fixture","model":"claude-opus-5-5","usage":{"input_tokens":4,"output_tokens":0,"cache_creation_input_tokens":600%s}}}`, tt.split)
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatClaude,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic},
+			}
+			state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			require.Nil(t, HandleStreamResponseData(ctx, info, state, start))
+			require.Nil(t, HandleStreamResponseData(ctx, info, state, delta))
+			assert.Contains(t, rec.Body.String(), "data: "+start+"\n")
+			assert.Contains(t, rec.Body.String(), "data: "+delta+"\n")
+			assert.Equal(t, 600, state.Usage.PromptTokensDetails.CachedCreationTokens)
+			assert.Equal(t, tt.want5m, state.Usage.ClaudeCacheCreation5mTokens)
+			assert.Equal(t, tt.want1h, state.Usage.ClaudeCacheCreation1hTokens)
+			assert.Equal(t, 2, state.Usage.CompletionTokens)
+		})
+	}
 }
 
 func TestBuildMessageDeltaPatchUsage(t *testing.T) {

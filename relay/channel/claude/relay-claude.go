@@ -72,10 +72,12 @@ func shouldSkipClaudeMessageDeltaUsagePatch(info *relaycommon.RelayInfo) bool {
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled {
 		return true
 	}
-	if info == nil {
+	if info == nil || info.ChannelMeta == nil {
 		return false
 	}
-	return info.ChannelSetting.PassThroughBodyEnabled
+	// Preserve the upstream usage event on native Anthropic channels. The
+	// relay still accumulates usage from both events for internal accounting.
+	return info.ChannelType == constant.ChannelTypeAnthropic || info.ChannelSetting.PassThroughBodyEnabled
 }
 
 func patchClaudeMessageDeltaUsageData(data string, usage *dto.ClaudeUsage) string {
