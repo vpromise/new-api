@@ -82,6 +82,45 @@ func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, invalid.status)
 }
 
+func TestClaudeMessagesPreservesUpstreamErrorType(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		kind   string
+		stream bool
+	}{
+		{http.StatusBadRequest, "invalid_request_error", false},
+		{http.StatusTooManyRequests, "rate_limit_error", true},
+		{529, "overloaded_error", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			h := newRelayHarness(t)
+			channel := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+			channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+			h.install(t, channel)
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":%q,"message":"upstream message"}}`, tc.kind)
+			}
+
+			body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"test"}],"max_tokens":32,"stream":%t}`, relayTestModel, tc.stream)
+			outcome := h.post(t, "/v1/messages", body)
+			require.Equal(t, tc.status, outcome.status, outcome.body)
+			var result struct {
+				Type  string `json:"type"`
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal([]byte(outcome.body), &result))
+			assert.Equal(t, "error", result.Type)
+			assert.Equal(t, tc.kind, result.Error.Type)
+			assert.Contains(t, result.Error.Message, "upstream message")
+		})
+	}
+}
+
 func TestClaudeBodyPassthroughRespectsChannelHeaderOverrides(t *testing.T) {
 	h := newRelayHarness(t)
 	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {

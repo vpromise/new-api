@@ -152,7 +152,11 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
 		if httpResp.StatusCode != http.StatusOK {
-			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			if info.ChannelType == constant.ChannelTypeAnthropic {
+				newAPIError = service.ClaudeRelayErrorHandler(c.Request.Context(), httpResp)
+			} else {
+				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			}
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
@@ -211,6 +215,17 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 
 	const maxResponseBytes = 64 << 10
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if resp.StatusCode != http.StatusOK {
+		if err == nil && len(raw) <= maxResponseBytes {
+			if apiErr := service.ParseClaudeUpstreamError(raw, resp.StatusCode); apiErr != nil {
+				return 0, apiErr
+			}
+		}
+		return 0, types.WithClaudeError(types.ClaudeError{
+			Type:    "api_error",
+			Message: fmt.Sprintf("upstream token count returned HTTP %d", resp.StatusCode),
+		}, resp.StatusCode)
+	}
 	var result struct {
 		InputTokens *int64            `json:"input_tokens"`
 		Error       types.ClaudeError `json:"error"`
@@ -220,15 +235,6 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	}
 	if err == nil {
 		err = common.Unmarshal(raw, &result)
-	}
-	if resp.StatusCode != http.StatusOK {
-		if err != nil || result.Error.Type == "" || result.Error.Message == "" {
-			result.Error = types.ClaudeError{
-				Type:    "api_error",
-				Message: fmt.Sprintf("upstream token count returned HTTP %d", resp.StatusCode),
-			}
-		}
-		return 0, types.WithClaudeError(result.Error, resp.StatusCode)
 	}
 	if err != nil || result.InputTokens == nil || *result.InputTokens < 0 || result.Error.Type != "" {
 		return 0, types.NewErrorWithStatusCode(errors.New("invalid upstream token count response"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)

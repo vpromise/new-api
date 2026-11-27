@@ -223,14 +223,17 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
-			result = ClaudeError{
-				Message: e.Error(),
-				Type:    fmt.Sprintf("%v", openAIError.Code),
+			result = ClaudeError{Message: e.Error(), Type: openAIError.Type}
+			if openAIError.Code != nil {
+				if code := fmt.Sprint(openAIError.Code); code != "" {
+					result.Type = code
+				}
 			}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
 			result = claudeError
+			result.Message = e.Error()
 		}
 	default:
 		result = ClaudeError{

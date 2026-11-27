@@ -84,7 +84,28 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 	return claudeErr
 }
 
-func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) *types.NewAPIError {
+	return relayErrorHandler(ctx, resp, showBodyWhenFail, false)
+}
+
+func ClaudeRelayErrorHandler(ctx context.Context, resp *http.Response) *types.NewAPIError {
+	return relayErrorHandler(ctx, resp, false, true)
+}
+
+// ParseClaudeUpstreamError recognizes the native Anthropic error envelope.
+func ParseClaudeUpstreamError(body []byte, status int) *types.NewAPIError {
+	var response struct {
+		Type  string            `json:"type"`
+		Error types.ClaudeError `json:"error"`
+	}
+	if err := common.Unmarshal(body, &response); err != nil || response.Type != "error" ||
+		response.Error.Type == "" || response.Error.Message == "" {
+		return nil
+	}
+	return types.WithClaudeError(response.Error, status)
+}
+
+func relayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail, nativeClaude bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
 	responseBody, err := io.ReadAll(resp.Body)
@@ -92,6 +113,11 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	CloseResponseBodyGracefully(resp)
+	if nativeClaude {
+		if claudeError := ParseClaudeUpstreamError(responseBody, resp.StatusCode); claudeError != nil {
+			return claudeError
+		}
+	}
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)
