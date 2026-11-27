@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
+
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
@@ -102,7 +104,46 @@ func ParseClaudeUpstreamError(body []byte, status int) *types.NewAPIError {
 		response.Error.Type == "" || response.Error.Message == "" {
 		return nil
 	}
-	return types.WithClaudeError(response.Error, status)
+	apiErr := types.WithClaudeError(response.Error, status)
+	apiErr.Err = &claudeUpstreamError{error: apiErr.Err, body: body}
+	return apiErr
+}
+
+type claudeUpstreamError struct {
+	error
+	body []byte
+}
+
+// ClaudeUpstreamErrorBody returns the original envelope for a verified native
+// error when its contents can be exposed under the existing redaction policy.
+func ClaudeUpstreamErrorBody(apiErr *types.NewAPIError, upstreamURLs []string, channelKey string) []byte {
+	var upstream *claudeUpstreamError
+	if !errors.As(apiErr, &upstream) {
+		return nil
+	}
+	if !safeClaudeUpstreamJSON(ojson.ParseBytes(upstream.body), upstreamURLs, channelKey) {
+		return nil
+	}
+	return upstream.body
+}
+
+func safeClaudeUpstreamJSON(value ojson.Result, upstreamURLs []string, channelKey string) bool {
+	if value.Type == ojson.String {
+		text := value.String()
+		return (channelKey == "" || !strings.Contains(text, channelKey)) &&
+			common.MaskSensitiveInfo(text, upstreamURLs...) == text
+	}
+	if !value.IsObject() && !value.IsArray() {
+		return true
+	}
+	safe := true
+	// Inspect the wire members individually, including duplicate JSON keys.
+	value.ForEach(func(key, entry ojson.Result) bool {
+		safe = safeClaudeUpstreamJSON(key, upstreamURLs, channelKey) &&
+			safeClaudeUpstreamJSON(entry, upstreamURLs, channelKey)
+		return safe
+	})
+	return safe
 }
 
 func relayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail, nativeClaude bool) (newApiErr *types.NewAPIError) {

@@ -22,13 +22,14 @@ import (
 )
 
 func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
+	const rejection = `{ "type":"error", "request_id":"req_upstream_count", "error":{"type":"invalid_request_error","message":"invalid beta"} }`
 	h := newRelayHarness(t)
 	h.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(request.Body, "reject this"):
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"invalid beta"}}`)
+			_, _ = io.WriteString(w, rejection)
 		case strings.Contains(request.Body, "invalid response"):
 			_, _ = io.WriteString(w, `{"input_tokens":-1}`)
 		default:
@@ -76,47 +77,57 @@ func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
 
 	rejected := h.sendWithHeaders(t, path, strings.Replace(body, "count this", "reject this", 1), headers)
 	assert.Equal(t, http.StatusBadRequest, rejected.status)
-	assert.Contains(t, rejected.body, `"type":"invalid_request_error"`)
-	assert.Contains(t, rejected.body, "invalid beta")
+	assert.Equal(t, rejection, rejected.body)
+	assert.NotEmpty(t, rejected.header.Get(common.RequestIdKey))
 	invalid := h.sendWithHeaders(t, path, strings.Replace(body, "count this", "invalid response", 1), headers)
 	assert.Equal(t, http.StatusBadGateway, invalid.status)
 }
 
-func TestClaudeMessagesPreservesUpstreamErrorType(t *testing.T) {
+func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
-		status int
-		kind   string
-		stream bool
+		name, kind string
+		status     int
+		stream     bool
+		protected  bool
+		duplicate  bool
 	}{
-		{http.StatusBadRequest, "invalid_request_error", false},
-		{http.StatusTooManyRequests, "rate_limit_error", true},
-		{529, "overloaded_error", true},
+		{name: "invalid request", status: http.StatusBadRequest, kind: "invalid_request_error"},
+		{name: "rate limit before SSE", status: http.StatusTooManyRequests, kind: "rate_limit_error", stream: true},
+		{name: "overload before SSE", status: 529, kind: "overloaded_error", stream: true},
+		{name: "sensitive upstream values", status: http.StatusBadRequest, kind: "invalid_request_error", protected: true},
+		{name: "escaped key in a duplicate member", status: http.StatusBadRequest, kind: "invalid_request_error", protected: true, duplicate: true},
 	} {
-		t.Run(tc.kind, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newRelayHarness(t)
-			channel := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+			const key = "upstream-claude-key"
+			channel := h.newChannel(constant.ChannelTypeAnthropic, key)
 			channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
 			h.install(t, channel)
+			upstream := fmt.Sprintf(`{ "type":"error", "request_id":"req_upstream", "error":{"type":%q,"message":"upstream message"} }`, tc.kind)
+			if tc.duplicate {
+				upstream = fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":"upstream message"},"debug":{"credential":"upstream-claude-\u006bey"},"debug":null}`, tc.kind)
+			} else if tc.protected {
+				upstream = fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q},"debug":{"credential":"upstream-claude-\u006bey"}}`,
+					tc.kind, "upstream message "+channel.GetBaseURL()+" "+key)
+			}
 			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.status)
-				_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":%q,"message":"upstream message"}}`, tc.kind)
+				_, _ = io.WriteString(w, upstream)
 			}
 
 			body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"test"}],"max_tokens":32,"stream":%t}`, relayTestModel, tc.stream)
 			outcome := h.post(t, "/v1/messages", body)
 			require.Equal(t, tc.status, outcome.status, outcome.body)
-			var result struct {
-				Type  string `json:"type"`
-				Error struct {
-					Type    string `json:"type"`
-					Message string `json:"message"`
-				} `json:"error"`
+			assert.NotEmpty(t, outcome.header.Get(common.RequestIdKey))
+			if tc.protected {
+				assert.Contains(t, outcome.body, tc.kind)
+				assert.NotContains(t, outcome.body, channel.GetBaseURL())
+				assert.NotContains(t, outcome.body, key)
+				assert.NotContains(t, outcome.body, "debug")
+				return
 			}
-			require.NoError(t, common.Unmarshal([]byte(outcome.body), &result))
-			assert.Equal(t, "error", result.Type)
-			assert.Equal(t, tc.kind, result.Error.Type)
-			assert.Contains(t, result.Error.Message, "upstream message")
+			assert.Equal(t, upstream, outcome.body)
 		})
 	}
 }

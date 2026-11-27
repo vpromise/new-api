@@ -104,6 +104,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			if relayFormat == types.RelayFormatClaude && !c.Writer.Written() {
+				writeClaudeRelayError(c, newAPIError)
+				return
+			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
@@ -304,16 +308,33 @@ func CountClaudeTokens(c *gin.Context) {
 	inputTokens, apiErr := relay.CountClaudeTokens(c, info)
 	if apiErr != nil {
 		service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
-		claudeError := apiErr.ToClaudeError(common.UpstreamAddresses(c)...)
-		claudeError.Message = common.MessageWithRequestId(claudeError.Message, c.GetString(common.RequestIdKey))
-		c.JSON(apiErr.StatusCode, gin.H{
-			"type":  "error",
-			"error": claudeError,
-		})
+		writeClaudeRelayError(c, apiErr)
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
+}
+
+func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
+	upstreamURLs := common.UpstreamAddresses(c)
+	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	if body := service.ClaudeUpstreamErrorBody(apiErr, upstreamURLs, channelKey); body != nil {
+		c.Data(apiErr.StatusCode, "application/json; charset=utf-8", body)
+		return
+	}
+	claudeError := apiErr.ToClaudeError(upstreamURLs...)
+	if apiErr.GetErrorType() == types.ErrorTypeClaudeError {
+		if common.MaskSensitiveInfo(claudeError.Type, upstreamURLs...) != claudeError.Type ||
+			(channelKey != "" && strings.Contains(claudeError.Type, channelKey)) {
+			claudeError.Type = "api_error"
+		}
+		if channelKey != "" {
+			claudeError.Message = strings.ReplaceAll(claudeError.Message, channelKey, "***")
+		}
+	}
+	claudeError.Message = common.MessageWithRequestId(claudeError.Message, c.GetString(common.RequestIdKey))
+	c.JSON(apiErr.StatusCode, gin.H{"type": "error", "error": claudeError})
 }
 
 var upgrader = websocket.Upgrader{
