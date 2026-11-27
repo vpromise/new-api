@@ -129,6 +129,10 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 		anthropicVersion = "2023-06-01"
 	}
 	req.Set("anthropic-version", anthropicVersion)
+	const sessionHeader = "X-Claude-Code-Session-Id"
+	if sessionID := c.Request.Header.Get(sessionHeader); info.RelayFormat == types.RelayFormatClaude && sessionID != "" {
+		req.Set(sessionHeader, sessionID)
+	}
 	CommonClaudeHeadersOperation(c, req, info)
 	return nil
 }

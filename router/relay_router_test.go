@@ -145,12 +145,13 @@ func TestClaudeBodyPassthroughRespectsChannelHeaderOverrides(t *testing.T) {
 	h.install(t, candidate)
 	body := `{ "model":"` + relayTestModel + `", "max_tokens":32, "messages":[{"role":"user","content":"hello"}], "inference_extension":true }`
 	headers := http.Header{
-		"Content-Type":     {"application/json"},
-		"X-Api-Key":        {relayTestToken},
-		"User-Agent":       {"claude-cli/fixture"},
-		"X-App":            {"cli"},
-		"X-Stainless-Lang": {"js"},
-		"X-Client-Trace":   {"internal-trace"},
+		"Content-Type":             {"application/json"},
+		"X-Api-Key":                {relayTestToken},
+		"User-Agent":               {"claude-cli/fixture"},
+		"X-App":                    {"cli"},
+		"X-Stainless-Lang":         {"js"},
+		"X-Client-Trace":           {"internal-trace"},
+		"X-Claude-Code-Session-Id": {"client-session"},
 	}
 
 	baseline := h.sendWithHeaders(t, "/v1/messages", body, headers)
@@ -163,7 +164,8 @@ func TestClaudeBodyPassthroughRespectsChannelHeaderOverrides(t *testing.T) {
 	candidate.HeaderOverride = common.GetPointer(`{
 		"User-Agent":"{client_header:User-Agent}",
 		"X-App":"{client_header:X-App}",
-		"X-Stainless-Lang":"{client_header:X-Stainless-Lang}"
+		"X-Stainless-Lang":"{client_header:X-Stainless-Lang}",
+		"X-Claude-Code-Session-Id":"managed-session"
 	}`)
 	h.install(t, candidate)
 	outcome := h.sendWithHeaders(t, "/v1/messages", body, headers)
@@ -177,6 +179,108 @@ func TestClaudeBodyPassthroughRespectsChannelHeaderOverrides(t *testing.T) {
 	assert.Equal(t, "upstream-claude-key", sent[0].Header.Get("X-Api-Key"))
 	assert.Empty(t, sent[0].Header.Get("Authorization"))
 	assert.Empty(t, sent[0].Header.Get("X-Client-Trace"))
+	assert.Equal(t, "managed-session", sent[0].Header.Get("X-Claude-Code-Session-Id"))
+}
+
+func TestClaudeNativeContinuationRelaysSessionAndSignedHistory(t *testing.T) {
+	h := newRelayHarness(t)
+	channel := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, channel)
+
+	const upstream = `{"id":"msg_signed","type":"message","role":"assistant","model":"test-model","content":[{"type":"thinking","thinking":"","signature":"Abc/+=XYZ"},{"type":"text","text":"reply"}],"stop_reason":"end_turn","usage":{"input_tokens":90,"output_tokens":4},"input_transformations":[]}`
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, upstream)
+	}
+
+	headers := http.Header{
+		"Authorization":            {"Bearer " + relayTestToken},
+		"Content-Type":             {"application/json"},
+		"X-Claude-Code-Session-Id": {"e4cb6f57-c483-441f-adbd-c89513d71b45"},
+	}
+	prefix := fmt.Sprintf(`{"model":%q,"max_tokens":64,"messages":[{"role":"user","content":"Question."}`, relayTestModel)
+	bodies := []string{
+		prefix + ` ]}`,
+		prefix + `, {"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"Abc/+=XYZ"},{"type":"text","text":"reply"}]}, {"role":"user","content":"Continue."}]}`,
+	}
+	for _, body := range bodies {
+		response := h.sendWithHeaders(t, "/v1/messages", body, headers)
+		require.Equal(t, http.StatusOK, response.status, response.body)
+		assert.Equal(t, upstream, response.body)
+	}
+	captured := h.upstream.captured()
+	require.Len(t, captured, 2)
+	for i, request := range captured {
+		assert.Equal(t, bodies[i], request.Body)
+		assert.Equal(t, headers.Get("X-Claude-Code-Session-Id"), request.Header.Get("X-Claude-Code-Session-Id"))
+	}
+}
+
+func TestClaudeNativeRelaysSafeguardsAndCacheUsage(t *testing.T) {
+	const tool = `{"type":"tool_use","id":"toolu_fixture","name":"demo_lookup","input":{}}`
+	const verdict = `"safeguard_results":[{"type":"dangerous_tool_use","availability":"available","tool_uses":[{"tool_use_id":"toolu_fixture","evaluation":{"type":"evaluated","action":"not_flagged"}}]}]`
+	startUsages := []string{
+		`{"input_tokens":19,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":2048}`,
+		`{"input_tokens":19,"output_tokens":0,"cache_read_input_tokens":2048,"cache_creation_input_tokens":0}`,
+	}
+	usages := []string{
+		`"usage":{"input_tokens":19,"output_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":2048,"cache_creation":{"ephemeral_5m_input_tokens":2048,"ephemeral_1h_input_tokens":0}}`,
+		`"usage":{"input_tokens":19,"output_tokens":4,"cache_read_input_tokens":2048,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}`,
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			h := newRelayHarness(t)
+			channel := h.newChannel(constant.ChannelTypeAnthropic, "upstream-claude-key")
+			channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+			h.install(t, channel)
+			delta := func(usage string) string {
+				return `{"type":"message_delta","delta":{"stop_reason":"tool_use",` + verdict + `},` + usage + `}`
+			}
+			whole := func(usage string) string {
+				return `{"id":"msg_tool","type":"message","role":"assistant","model":"test-model","content":[` + tool + `],"stop_reason":"tool_use",` + verdict + `,` + usage + `}`
+			}
+			h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+				usage := usages[attempt-1]
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, event := range []struct{ name, data string }{
+						{"message_start", `{"type":"message_start","message":{"id":"msg_tool","type":"message","role":"assistant","model":"test-model","content":[],"usage":` + startUsages[attempt-1] + "}}"},
+						{"content_block_start", `{"type":"content_block_start","index":0,"content_block":` + tool + "}"},
+						{"message_delta", delta(usage)},
+						{"message_stop", `{"type":"message_stop"}`},
+					} {
+						_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, whole(usage))
+			}
+			headers := http.Header{
+				"Authorization":  {"Bearer " + relayTestToken},
+				"Content-Type":   {"application/json"},
+				"Anthropic-Beta": {"dangerous-tool-use-2026-09-03"},
+			}
+			body := fmt.Sprintf(`{"model":%q,"stream":%t,"max_tokens":64,"system":[{"type":"text","text":"stable cache prefix","cache_control":{"type":"ephemeral","ttl":"5m"}}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}],"messages":[{"role":"user","content":"Use the tool."}]}`, relayTestModel, stream)
+			for _, usage := range usages {
+				response := h.sendWithHeaders(t, "/v1/messages", body, headers)
+				require.Equal(t, http.StatusOK, response.status, response.body)
+				if stream {
+					assert.Contains(t, response.body, "data: "+delta(usage))
+					assert.Contains(t, response.body, tool)
+				} else {
+					assert.Equal(t, whole(usage), response.body)
+				}
+			}
+			captured := h.upstream.captured()
+			require.Len(t, captured, 2)
+			for _, request := range captured {
+				assert.Equal(t, body, request.Body)
+				assert.Equal(t, "dangerous-tool-use-2026-09-03", request.Header.Get("Anthropic-Beta"))
+			}
+		})
+	}
 }
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
