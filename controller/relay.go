@@ -320,6 +320,12 @@ func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
 	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	if body := service.ClaudeUpstreamErrorBody(apiErr, upstreamURLs, channelKey); body != nil {
+		if c.Request.URL.Path == "/v1/messages" && apiErr.StatusCode == http.StatusBadRequest &&
+			apiErr.ToClaudeError().Type == "invalid_request_error" {
+			if requestID := service.ClaudeUpstreamRequestID(apiErr); requestID != "" {
+				c.Header("Request-Id", requestID)
+			}
+		}
 		c.Data(apiErr.StatusCode, "application/json; charset=utf-8", body)
 		return
 	}
