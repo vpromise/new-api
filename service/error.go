@@ -111,7 +111,18 @@ func ParseClaudeUpstreamError(body []byte, status int) *types.NewAPIError {
 
 type claudeUpstreamError struct {
 	error
-	body []byte
+	body      []byte
+	requestID string
+}
+
+// ClaudeUpstreamRequestID returns an ID confirmed by both the native error
+// envelope and the corresponding upstream header.
+func ClaudeUpstreamRequestID(apiErr *types.NewAPIError) string {
+	var upstream *claudeUpstreamError
+	if errors.As(apiErr, &upstream) {
+		return upstream.requestID
+	}
+	return ""
 }
 
 // ClaudeUpstreamErrorBody returns the original envelope for a verified native
@@ -156,6 +167,11 @@ func relayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	CloseResponseBodyGracefully(resp)
 	if nativeClaude {
 		if claudeError := ParseClaudeUpstreamError(responseBody, resp.StatusCode); claudeError != nil {
+			upstream := claudeError.Err.(*claudeUpstreamError)
+			requestID := resp.Header.Get("Request-Id")
+			if requestID != "" && requestID == ojson.GetBytes(responseBody, "request_id").String() {
+				upstream.requestID = requestID
+			}
 			return claudeError
 		}
 	}
