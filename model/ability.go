@@ -40,6 +40,13 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	return abilities, err
 }
 
+// HasModelAbility checks eligibility whether the associated channel is enabled or not.
+func HasModelAbility(groups []string, modelName string) (bool, error) {
+	var count int64
+	err := DB.Model(&Ability{}).Where("model = ? AND "+commonGroupCol+" IN ?", modelName, groups).Count(&count).Error
+	return count > 0, err
+}
+
 func GetGroupEnabledModels(group string) []string {
 	var models []string
 	// Find distinct models

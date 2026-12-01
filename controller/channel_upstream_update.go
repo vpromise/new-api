@@ -240,10 +240,18 @@ func collectPendingUpstreamModelChangesFromModels(
 	return normalizeModelNames(pendingAdd), normalizeModelNames(pendingRemove)
 }
 
-func collectPendingUpstreamModelChanges(channel *model.Channel, settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
-	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
+func collectPendingUpstreamModelChanges(channel *model.Channel, settings *dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
+	var upstreamModels []string
+	if settings.UpstreamModelUpdateMirrorEnabled && channel.Type == constant.ChannelTypeAnthropic {
+		upstreamModels, err = syncClaudeChannelCatalog(channel, settings)
+	} else {
+		upstreamModels, err = fetchChannelUpstreamModelIDs(channel)
+	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if settings.UpstreamModelUpdateMirrorEnabled && len(upstreamModels) == 0 {
+		return nil, nil, errors.New("upstream model catalog is empty")
 	}
 	pendingAddModels, pendingRemoveModels = collectPendingUpstreamModelChangesFromModels(
 		channel.GetModels(),
@@ -606,8 +614,28 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		}
 	}
 
-	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
+	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, settings)
 	settings.UpstreamModelUpdateLastCheckTime = now
+	if settings.UpstreamModelUpdateMirrorEnabled {
+		models := channel.Models
+		if fetchErr == nil {
+			if allowAutoApply && settings.UpstreamModelUpdateAutoSyncEnabled {
+				if len(pendingAddModels) > 0 || len(pendingRemoveModels) > 0 {
+					merged := mergeModelNames(channel.GetModels(), pendingAddModels)
+					models = strings.Join(subtractModelNames(merged, pendingRemoveModels), ",")
+					autoAdded = len(pendingAddModels)
+				}
+				pendingAddModels, pendingRemoveModels = nil, nil
+			}
+			settings.UpstreamModelUpdateLastDetectedModels = pendingAddModels
+			settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
+		}
+		changed := channel.Models != models
+		if err := channel.SaveModelMirror(*settings, models); err != nil {
+			return false, 0, err
+		}
+		return changed, autoAdded, fetchErr
+	}
 	if fetchErr != nil {
 		if err = updateChannelUpstreamModelSettings(channel, *settings, false); err != nil {
 			return false, 0, err

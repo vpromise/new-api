@@ -611,3 +611,39 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
 }
+
+func TestClaudeCatalogPublishesOnlyCompletePages(t *testing.T) {
+	for _, tc := range []struct {
+		name, last string
+		valid      bool
+	}{
+		{"complete", `{"data":[{"id":"claude-b"}],"has_more":false}`, true},
+		{"partial", `{"data":[{"id":"claude-b"},{}],"has_more":false}`, false},
+		{"duplicate", `{"data":[{"id":"claude-a"}],"has_more":false}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "2023-06-01", r.Header.Get("anthropic-version"))
+				if after := r.URL.Query().Get("after_id"); after == "" {
+					_, _ = w.Write([]byte(`{"data":[{"id":"claude-a"}],"last_id":"claude-a","has_more":true}`))
+				} else {
+					assert.Equal(t, "claude-a", after)
+					_, _ = w.Write([]byte(tc.last))
+				}
+			}))
+			defer server.Close()
+			channel := model.Channel{Type: constant.ChannelTypeAnthropic, BaseURL: &server.URL, Key: "fixture"}
+			settings := dto.ChannelOtherSettings{ClaudeModelCatalog: map[string]common.RawMessage{"claude-old": common.RawMessage(`{"id":"claude-old"}`)}}
+			ids, err := syncClaudeChannelCatalog(&channel, &settings)
+			if tc.valid {
+				require.NoError(t, err)
+				assert.ElementsMatch(t, []string{"claude-a", "claude-b"}, ids)
+				assert.NotContains(t, settings.ClaudeModelCatalog, "claude-old")
+			} else {
+				require.Error(t, err)
+				assert.Len(t, settings.ClaudeModelCatalog, 1)
+				assert.Contains(t, settings.ClaudeModelCatalog, "claude-old")
+			}
+		})
+	}
+}

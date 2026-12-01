@@ -45,8 +45,17 @@ func Distribute() func(c *gin.Context) {
 			RequestPath: c.Request.URL.Path,
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
+		if common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path) && strings.TrimSpace(c.GetHeader("anthropic-version")) == "" {
+			abortWithOpenAiMessage(c, http.StatusBadRequest, "anthropic-version: header is required")
+			return
+		}
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
+			var nativeErr claudeEnvelopeError
+			if errors.As(err, &nativeErr) {
+				abortWithOpenAiMessage(c, http.StatusBadRequest, nativeErr.Error())
+				return
+			}
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
@@ -125,6 +134,11 @@ func Distribute() func(c *gin.Context) {
 					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model)
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+				}
+				if selectErr.NoAvailableChannel && common.IsClaudeMessagePath(c.Request.URL.Path) &&
+					!claudeModelConfigured(c, usingGroup, modelRequest.Model) {
+					abortWithOpenAiMessage(c, http.StatusNotFound, "model: "+modelRequest.Model)
+					return
 				}
 				abortWithOpenAiMessage(c, selectErr.StatusCode, message, selectErr.Code)
 				return
@@ -309,6 +323,9 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 			return nil, err
 		}
 		if !ojson.ValidBytes(requestBody) {
+			if common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path) {
+				return nil, invalidClaudeJSON(requestBody)
+			}
 			return nil, errors.New("invalid JSON request body")
 		}
 		_, _ = keys.Write(requestBody)
@@ -316,9 +333,19 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
 	}
-	values, err := common.ReadBodyJSONFields(storage, "model", "group")
+	fields := []string{"model", "group"}
+	nativeClaude := common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path)
+	if nativeClaude {
+		fields = append(fields, "messages", "max_tokens")
+	}
+	values, err := common.ReadBodyJSONFields(storage, fields...)
 	if err != nil {
 		return nil, err
+	}
+	if nativeClaude {
+		if err := validateClaudeEnvelope(values[0], values[2], values[3]); err != nil {
+			return nil, err
+		}
 	}
 	model, err := getJSONStringValue(values[0], "model")
 	if err != nil {
@@ -778,4 +805,15 @@ func extractModelNameFromGeminiPath(path string) string {
 
 	// 返回模型名部分
 	return path[startIndex : startIndex+colonIndex]
+}
+
+// claudeModelConfigured includes disabled abilities, which can distinguish
+// an unknown model from a supported model whose channel is temporarily down.
+func claudeModelConfigured(c *gin.Context, group, modelName string) bool {
+	groups := []string{group}
+	if group == "auto" {
+		groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+	}
+	configured, err := model.HasModelAbility(groups, modelName)
+	return err != nil || configured
 }

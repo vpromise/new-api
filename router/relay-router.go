@@ -3,6 +3,7 @@ package router
 import (
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
@@ -24,7 +25,7 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		modelsRouter.GET("", func(c *gin.Context) {
 			switch {
-			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
+			case common.IsClaudeModelsRequest(c):
 				controller.ListModels(c, constant.ChannelTypeAnthropic)
 			case c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "": // 单独的适配
 				controller.ListModels(c, constant.ChannelTypeGemini)
@@ -35,7 +36,7 @@ func SetRelayRouter(router *gin.Engine) {
 
 		modelsRouter.GET("/:model", func(c *gin.Context) {
 			switch {
-			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
+			case common.IsClaudeModelsRequest(c):
 				controller.RetrieveModel(c, constant.ChannelTypeAnthropic)
 			default:
 				controller.RetrieveModel(c, constant.ChannelTypeOpenAI)

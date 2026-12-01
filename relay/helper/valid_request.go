@@ -319,10 +319,10 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 		return nil, err
 	}
 	if textRequest.Messages == nil || len(textRequest.Messages) == 0 {
-		return nil, errors.New("field messages is required")
+		return nil, errors.New("messages: Field required")
 	}
 	if textRequest.Model == "" {
-		return nil, errors.New("field model is required")
+		return nil, errors.New("model: Field required")
 	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")

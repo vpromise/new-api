@@ -161,6 +161,11 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
 		}
+		if info.ChannelType == constant.ChannelTypeAnthropic && !c.Writer.Written() {
+			if id := httpResp.Header.Get("Request-Id"); common.ValidClaudeRequestID(id) {
+				c.Header("Request-Id", id)
+			}
+		}
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
@@ -217,7 +222,7 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if resp.StatusCode != http.StatusOK {
 		if err == nil && len(raw) <= maxResponseBytes {
-			if apiErr := service.ParseClaudeUpstreamError(raw, resp.StatusCode); apiErr != nil {
+			if apiErr := service.ParseClaudeUpstreamError(raw, resp.StatusCode, resp.Header); apiErr != nil {
 				return 0, apiErr
 			}
 		}
@@ -238,6 +243,9 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	}
 	if err != nil || result.InputTokens == nil || *result.InputTokens < 0 || result.Error.Type != "" {
 		return 0, types.NewErrorWithStatusCode(errors.New("invalid upstream token count response"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
+	if id := resp.Header.Get("Request-Id"); common.ValidClaudeRequestID(id) {
+		c.Header("Request-Id", id)
 	}
 	return *result.InputTokens, nil
 }

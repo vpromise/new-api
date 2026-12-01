@@ -560,6 +560,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
 		if generalSettings.PingIntervalEnabled && !info.DisablePing {
+			if common2.IsClaudeMessagePath(c.Request.URL.Path) {
+				common2.ClaudeProtocolRequestID(c)
+			}
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
 			defer stopPinger()

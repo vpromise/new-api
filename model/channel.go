@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1224,6 +1225,41 @@ func (channel *Channel) SetSetting(setting dto.ChannelSettings) {
 		return
 	}
 	channel.Setting = common.GetPointer[string](string(settingBytes))
+}
+
+// SaveModelMirror commits a catalog fetched outside the transaction. Channel
+// edits that change the upstream invalidate the fetch. Routing abilities are
+// rebuilt from the current row so concurrent group or status edits survive.
+func (channel *Channel) SaveModelMirror(settings dto.ChannelOtherSettings, models string) error {
+	var current Channel
+	changed := models != channel.Models
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).First(&current, channel.Id).Error; err != nil {
+			return err
+		}
+		if current.Models != channel.Models || current.OtherSettings != channel.OtherSettings ||
+			current.Type != channel.Type || current.Key != channel.Key || current.GetBaseURL() != channel.GetBaseURL() ||
+			!reflect.DeepEqual(current.HeaderOverride, channel.HeaderOverride) ||
+			!reflect.DeepEqual(current.ModelMapping, channel.ModelMapping) || !reflect.DeepEqual(current.Setting, channel.Setting) {
+			return errors.New("model catalog sync skipped because channel settings changed")
+		}
+		current.Models = models
+		current.SetOtherSettings(settings)
+		if err := tx.Model(&current).Updates(map[string]any{"settings": current.OtherSettings, "models": models}).Error; err != nil {
+			return err
+		}
+		if changed {
+			return current.UpdateAbilities(tx)
+		}
+		return nil
+	})
+	if err == nil {
+		*channel = current
+		if changed {
+			BumpSyncTopic(SyncTopicChannels)
+		}
+	}
+	return err
 }
 
 func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {

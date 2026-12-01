@@ -5,11 +5,23 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
+
+func abortInvalidRelayToken(c *gin.Context, missing bool) {
+	message := common.TranslateMessage(c, i18n.MsgTokenInvalid)
+	if common.IsClaudeMessagePath(c.Request.URL.Path) || common.IsClaudeModelsRequest(c) {
+		message = "invalid x-api-key"
+		if missing {
+			message = "x-api-key header is required"
+		}
+	}
+	abortWithOpenAiMessage(c, http.StatusUnauthorized, message)
+}
 
 func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code ...types.ErrorCode) {
 	codeStr := ""
@@ -17,6 +29,12 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		codeStr = string(code[0])
 	}
 	userId := c.GetInt("id")
+	if common.IsClaudeMessagePath(c.Request.URL.Path) || common.IsClaudeModelsRequest(c) {
+		common.WriteClaudeProtocolError(c, statusCode, common.MaskSensitiveInfo(message, common.UpstreamAddresses(c)...))
+		c.Abort()
+		logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+		return
+	}
 	_, preparedPluginRoute := c.Get(pluginruntime.ContextKeyRouteRequest)
 	if !preparedPluginRoute || !RespondTaskPluginError(c, &dto.TaskError{
 		Code:       codeStr,

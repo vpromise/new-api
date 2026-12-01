@@ -95,17 +95,25 @@ func ClaudeRelayErrorHandler(ctx context.Context, resp *http.Response) *types.Ne
 }
 
 // ParseClaudeUpstreamError recognizes the native Anthropic error envelope.
-func ParseClaudeUpstreamError(body []byte, status int) *types.NewAPIError {
+func ParseClaudeUpstreamError(body []byte, status int, headers ...http.Header) *types.NewAPIError {
 	var response struct {
 		Type  string            `json:"type"`
 		Error types.ClaudeError `json:"error"`
 	}
 	if err := common.Unmarshal(body, &response); err != nil || response.Type != "error" ||
-		response.Error.Type == "" || response.Error.Message == "" {
+		response.Error.Type == "" || response.Error.Type == "<nil>" || response.Error.Message == "" {
 		return nil
 	}
 	apiErr := types.WithClaudeError(response.Error, status)
-	apiErr.Err = &claudeUpstreamError{error: apiErr.Err, body: body}
+	upstream := &claudeUpstreamError{error: apiErr.Err, body: body}
+	if len(headers) > 0 {
+		headerID := headers[0].Get("Request-Id")
+		bodyID := ojson.GetBytes(body, "request_id").String()
+		if common.ValidClaudeRequestID(bodyID) && (headerID == "" || headerID == bodyID) {
+			upstream.requestID = bodyID
+		}
+	}
+	apiErr.Err = upstream
 	return apiErr
 }
 
@@ -115,8 +123,8 @@ type claudeUpstreamError struct {
 	requestID string
 }
 
-// ClaudeUpstreamRequestID returns an ID confirmed by both the native error
-// envelope and the corresponding upstream header.
+// ClaudeUpstreamRequestID returns the native envelope ID if it agrees with
+// the upstream header when present.
 func ClaudeUpstreamRequestID(apiErr *types.NewAPIError) string {
 	var upstream *claudeUpstreamError
 	if errors.As(apiErr, &upstream) {
@@ -166,12 +174,7 @@ func relayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	}
 	CloseResponseBodyGracefully(resp)
 	if nativeClaude {
-		if claudeError := ParseClaudeUpstreamError(responseBody, resp.StatusCode); claudeError != nil {
-			upstream := claudeError.Err.(*claudeUpstreamError)
-			requestID := resp.Header.Get("Request-Id")
-			if requestID != "" && requestID == ojson.GetBytes(responseBody, "request_id").String() {
-				upstream.requestID = requestID
-			}
+		if claudeError := ParseClaudeUpstreamError(responseBody, resp.StatusCode, resp.Header); claudeError != nil {
 			return claudeError
 		}
 	}

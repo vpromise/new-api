@@ -710,3 +710,47 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestClaudeMirrorRetainsConcurrentRoutingEdits(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			const added = "claude-mirror-new"
+			ch := model.Channel{Type: constant.ChannelTypeAnthropic, Key: "fixture", Group: "original", Models: "claude-old", Status: common.ChannelStatusEnabled}
+			settings := dto.ChannelOtherSettings{UpstreamModelUpdateMirrorEnabled: true, ClaudeModelCatalog: map[string]common.RawMessage{added: common.RawMessage(`{"id":"claude-mirror-new","type":"model"}`)}}
+			ch.SetOtherSettings(settings)
+			require.NoError(t, db.Create(&ch).Error)
+			require.NoError(t, db.First(&ch, ch.Id).Error)
+			stale := ch
+			require.NoError(t, db.Model(&ch).UpdateColumn("group", "edited").Error)
+			require.NoError(t, stale.SaveModelMirror(settings, added))
+			var abilities []model.Ability
+			require.NoError(t, db.Where("channel_id = ?", ch.Id).Find(&abilities).Error)
+			require.Len(t, abilities, 1)
+			assert.Equal(t, "edited", abilities[0].Group)
+			assert.Equal(t, added, abilities[0].Model)
+			ok, err := model.HasModelAbility([]string{"original"}, added)
+			require.NoError(t, err)
+			assert.False(t, ok)
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "edited")
+			previous := operation_setting.SelfUseModeEnabled
+			operation_setting.SelfUseModeEnabled = true
+			t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previous })
+			require.True(t, serveMirroredClaudeModels(ctx, ""))
+			assert.Equal(t, 200, rec.Code)
+			assert.Contains(t, rec.Body.String(), added)
+			ch = stale
+			newer := settings
+			newer.UpstreamModelUpdateLastCheckTime = 42
+			require.NoError(t, ch.SaveModelMirror(newer, added))
+			require.Error(t, stale.SaveModelMirror(settings, added))
+		})
+	}
+}

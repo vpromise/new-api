@@ -29,6 +29,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -108,7 +109,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				writeClaudeRelayError(c, newAPIError)
 				return
 			}
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			if relayFormat != types.RelayFormatClaude {
+				newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			}
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
@@ -122,10 +125,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
-				})
+				writeClaudeRelayError(c, newAPIError)
 			default:
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"error": newAPIError.ToOpenAIError(upstreamURLs...),
@@ -283,7 +283,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
-		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: relayClaudeError(c, apiError)})
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
@@ -294,13 +294,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 func CountClaudeTokens(c *gin.Context) {
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
-			},
-		})
+		common.WriteClaudeProtocolError(c, http.StatusBadRequest, common.MaskSensitiveInfo(err.Error(), common.UpstreamAddresses(c)...))
 		return
 	}
 
@@ -320,27 +314,36 @@ func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
 	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	if body := service.ClaudeUpstreamErrorBody(apiErr, upstreamURLs, channelKey); body != nil {
-		if c.Request.URL.Path == "/v1/messages" && apiErr.StatusCode == http.StatusBadRequest &&
-			apiErr.ToClaudeError().Type == "invalid_request_error" {
-			if requestID := service.ClaudeUpstreamRequestID(apiErr); requestID != "" {
-				c.Header("Request-Id", requestID)
+		if requestID := service.ClaudeUpstreamRequestID(apiErr); requestID != "" {
+			c.Header("Request-Id", requestID)
+		} else {
+			if updated, err := ojson.SetBytes(body, "request_id", common.ClaudeProtocolRequestID(c)); err == nil {
+				body = updated
 			}
 		}
 		c.Data(apiErr.StatusCode, "application/json; charset=utf-8", body)
 		return
 	}
+	c.JSON(apiErr.StatusCode, gin.H{"type": "error", "error": relayClaudeError(c, apiErr), "request_id": common.ClaudeProtocolRequestID(c)})
+}
+
+func relayClaudeError(c *gin.Context, apiErr *types.NewAPIError) types.ClaudeError {
+	upstreamURLs := common.UpstreamAddresses(c)
+	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	claudeError := apiErr.ToClaudeError(upstreamURLs...)
 	if apiErr.GetErrorType() == types.ErrorTypeClaudeError {
 		if common.MaskSensitiveInfo(claudeError.Type, upstreamURLs...) != claudeError.Type ||
 			(channelKey != "" && strings.Contains(claudeError.Type, channelKey)) {
 			claudeError.Type = "api_error"
 		}
-		if channelKey != "" {
-			claudeError.Message = strings.ReplaceAll(claudeError.Message, channelKey, "***")
-		}
 	}
-	claudeError.Message = common.MessageWithRequestId(claudeError.Message, c.GetString(common.RequestIdKey))
-	c.JSON(apiErr.StatusCode, gin.H{"type": "error", "error": claudeError})
+	if channelKey != "" {
+		claudeError.Message = strings.ReplaceAll(claudeError.Message, channelKey, "***")
+	}
+	if apiErr.GetErrorType() != types.ErrorTypeClaudeError || claudeError.Type == "" || claudeError.Type == "<nil>" {
+		claudeError.Type = common.ClaudeProtocolErrorType(apiErr.StatusCode)
+	}
+	return claudeError
 }
 
 var upgrader = websocket.Upgrader{
