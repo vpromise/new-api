@@ -94,7 +94,28 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 }
 
 func ClaudeRelayErrorHandler(ctx context.Context, resp *http.Response) *types.NewAPIError {
-	return relayErrorHandler(ctx, resp, false, true)
+	return WithClaudeRetryAfter(relayErrorHandler(ctx, resp, false, true), resp)
+}
+
+// WithClaudeRetryAfter attaches a single HTTP delay or date to its own attempt.
+func WithClaudeRetryAfter(err *types.NewAPIError, resp *http.Response) *types.NewAPIError {
+	if resp.StatusCode != http.StatusTooManyRequests || err == nil {
+		return err
+	}
+	values := resp.Header.Values("Retry-After")
+	if len(values) != 1 {
+		return err
+	}
+	value := strings.Trim(values[0], " \t")
+	if value == "" {
+		return err
+	}
+	if strings.Trim(value, "0123456789") == "" {
+		err.RetryAfter = value
+	} else if date, parseErr := http.ParseTime(value); parseErr == nil {
+		err.RetryAfter = date.UTC().Format(http.TimeFormat)
+	}
+	return err
 }
 
 // ParseClaudeUpstreamError recognizes the native Anthropic error envelope.

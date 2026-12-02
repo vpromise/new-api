@@ -91,6 +91,8 @@ const (
 )
 
 type NewAPIError struct {
+	// RetryAfter holds the validated delay supplied by the final upstream attempt.
+	RetryAfter     string `json:"-"`
 	Err            error
 	RelayError     any
 	skipRetry      bool

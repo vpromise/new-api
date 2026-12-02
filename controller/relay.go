@@ -312,6 +312,9 @@ func CountClaudeTokens(c *gin.Context) {
 }
 
 func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
+	if !c.Writer.Written() && apiErr.StatusCode == http.StatusTooManyRequests && apiErr.RetryAfter != "" {
+		c.Header("Retry-After", apiErr.RetryAfter)
+	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	c.Header("Content-Type", "application/json; charset=utf-8")

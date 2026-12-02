@@ -200,6 +200,74 @@ func TestNativeClaudeMessagesReturnsUpstreamValidation(t *testing.T) {
 	}
 }
 
+func TestClaudeFinalRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		values     []string
+		status     int
+		want       string
+	}{
+		{"messages", "/v1/messages", []string{"73"}, 429, "73"},
+		{"count", "/v1/messages/count_tokens", []string{"Wed, 21 Oct 2037 07:28:00 GMT"}, 429, "Wed, 21 Oct 2037 07:28:00 GMT"},
+		{"zero", "/v1/messages", []string{"0"}, 429, "0"},
+		{"invalid", "/v1/messages", []string{"channel-secret"}, 429, ""},
+		{"duplicate", "/v1/messages", []string{"73", "5"}, 429, ""},
+		{"different status", "/v1/messages", []string{"73"}, 400, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			h.install(t, h.newChannel(constant.ChannelTypeAnthropic, "fixture-key"))
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				for _, value := range tc.values {
+					w.Header().Add("Retry-After", value)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"fixture"}}`)
+			}
+			result := h.post(t, tc.path, fmt.Sprintf(`{"model":%q,"max_tokens":32,"messages":[{"role":"user","content":"test"}]}`, relayTestModel))
+			require.Equal(t, tc.status, result.status, result.body)
+			assert.Equal(t, tc.want, result.header.Get("Retry-After"))
+		})
+	}
+}
+
+func TestClaudeRetryAfterUsesFinalAttempt(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			h := newRelayHarness(t)
+			oldRetry := common.RetryTimes
+			common.RetryTimes = 1
+			t.Cleanup(func() { common.RetryTimes = oldRetry })
+			h.install(t, h.newChannel(constant.ChannelTypeAnthropic, "first"))
+			second := h.newChannel(constant.ChannelTypeAnthropic, "second")
+			require.NoError(t, second.Insert())
+			model.InitChannelCache()
+			h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				if attempt == 1 || status == http.StatusTooManyRequests {
+					delay := "73"
+					if attempt > 1 {
+						delay = "19"
+					}
+					w.Header().Set("Retry-After", delay)
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"fixture"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`)
+			}
+			response := h.post(t, "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":32,"messages":[{"role":"user","content":"fixture"}]}`, relayTestModel))
+			require.Len(t, h.upstream.captured(), 2, response.body)
+			require.Equal(t, status, response.status, response.body)
+			if status == http.StatusOK {
+				assert.Empty(t, response.header.Get("Retry-After"))
+			} else {
+				assert.Equal(t, "19", response.header.Get("Retry-After"))
+			}
+		})
+	}
+}
+
 func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind string

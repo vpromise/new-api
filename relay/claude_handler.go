@@ -242,13 +242,13 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	if resp.StatusCode != http.StatusOK {
 		if err == nil && len(raw) <= maxResponseBytes {
 			if apiErr := service.ParseClaudeChannelError(c, raw, resp.StatusCode, resp.Header); apiErr != nil {
-				return 0, apiErr
+				return 0, service.WithClaudeRetryAfter(apiErr, resp)
 			}
 		}
-		return 0, types.WithClaudeError(types.ClaudeError{
+		return 0, service.WithClaudeRetryAfter(types.WithClaudeError(types.ClaudeError{
 			Type:    "api_error",
 			Message: fmt.Sprintf("upstream token count returned HTTP %d", resp.StatusCode),
-		}, resp.StatusCode)
+		}, resp.StatusCode), resp)
 	}
 	var result struct {
 		InputTokens *int64            `json:"input_tokens"`
