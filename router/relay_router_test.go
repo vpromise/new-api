@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -16,9 +17,11 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
@@ -83,6 +86,118 @@ func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, invalid.status)
 }
 
+// The fixture returns its own opaque diagnostics only when it receives the
+// invalid input. The wire expectations do not depend on vendor error wording.
+func TestNativeClaudeMessagesReturnsUpstreamValidation(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const modelID = "claude-opus-4-6"
+	const user = `{"role":"user","content":"hello"}`
+	const badHistory = `{"role":"assistant","content":[{"type":"thinking","thinking":"fixture history","signature":"invalid-fixture"}]}`
+	const emptySignature = `{"role":"assistant","content":[{"type":"thinking","thinking":"fixture history","signature":""}]}`
+	const missingSignature = `{"role":"assistant","content":[{"type":"thinking","thinking":"fixture history"}]}`
+	const zero = `,"thinking":{"type":"enabled","budget_tokens":0}`
+	const maxTokens = `,"max_tokens":64`
+	errorBody := func(id string) string {
+		return `{ "type": "error", "request_id": "` + id + `", "error": { "type": "invalid_request_error", "message": "local fixture ` + id + `" }, "fixture": true }`
+	}
+	settings := operation_setting.GetGeneralSetting()
+	enabled, interval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = enabled, interval })
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+			h := newRelayHarness(t)
+			ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture-channel-key")
+			ch.Models = modelID
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: passthrough})
+			h.install(t, ch)
+			h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+				var id string
+				switch {
+				case strings.Contains(r.Header.Get("Anthropic-Beta"), "fixture-unknown-beta"):
+					id = "req_fixture_beta"
+				case !gjson.Get(r.Body, "max_tokens").Exists():
+					id = "req_fixture_missing"
+				case gjson.Get(r.Body, "thinking.type").Str == "enabled" && gjson.Get(r.Body, "thinking.budget_tokens").Raw == "0":
+					id = "req_fixture_zero"
+				case gjson.Get(r.Body, "messages.1.content.0.type").Str == "thinking":
+					signature := gjson.Get(r.Body, "messages.1.content.0.signature")
+					if !signature.Exists() {
+						id = "req_fixture_missing_signature"
+					} else if signature.Str == "" {
+						id = "req_fixture_empty_signature"
+					} else if signature.Str == "invalid-fixture" {
+						id = "req_fixture_signature"
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if id != "" {
+					if id == "req_fixture_missing" && gjson.Get(r.Body, "stream").Bool() {
+						time.Sleep(1150 * time.Millisecond)
+					}
+					w.Header().Set("Request-Id", id)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, errorBody(id))
+					return
+				}
+				w.Header().Set("Request-Id", "req_fixture_normal")
+				if gjson.Get(r.Body, "stream").Bool() {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "event: message_start\ndata: "+`{"type":"message_start","message":{"id":"msg_fixture","role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":3,"output_tokens":0}}}`+"\n\n"+
+						"event: message_delta\ndata: "+`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`+"\n\n"+
+						"event: message_stop\ndata: "+`{"type":"message_stop"}`+"\n\n")
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"received"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
+			}
+			for _, tc := range []struct {
+				name, fields, messages, id string
+			}{
+				{"regular", maxTokens, user, ""},
+				{"unknown beta", maxTokens, user, "req_fixture_beta"},
+				{"missing max_tokens", "", user, "req_fixture_missing"},
+				{"manual zero budget", maxTokens + zero, user, "req_fixture_zero"},
+				{"invalid signature", maxTokens, user + "," + badHistory + "," + user, "req_fixture_signature"},
+				{"empty signature", maxTokens, user + "," + emptySignature + "," + user, "req_fixture_empty_signature"},
+				{"absent signature", maxTokens, user + "," + missingSignature + "," + user, "req_fixture_missing_signature"},
+			} {
+				for _, stream := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+						h.upstream.reset()
+						headers := http.Header{"X-Api-Key": {relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+						if tc.id == "req_fixture_beta" {
+							headers["Anthropic-Beta"] = []string{"fixture-first", "fixture-unknown-beta"}
+						}
+						body := fmt.Sprintf(`{"model":%q,"messages":[%s],"stream":%t%s}`, modelID, tc.messages, stream, tc.fields)
+						response := h.sendWithHeaders(t, "/v1/messages", body, headers)
+						sent := h.upstream.captured()
+						require.Len(t, sent, 1, response.body)
+						assert.JSONEq(t, body, sent[0].Body)
+						if tc.id == "req_fixture_beta" {
+							assert.Equal(t, "fixture-first,fixture-unknown-beta", sent[0].Header.Get("Anthropic-Beta"))
+						}
+						if tc.id == "" {
+							require.Equal(t, http.StatusOK, response.status, response.body)
+							if stream {
+								assert.Contains(t, response.body, `"type":"message_stop"`)
+							} else {
+								assert.Equal(t, "received", gjson.Get(response.body, "content.0.text").Str)
+							}
+							assert.Equal(t, "req_fixture_normal", response.header.Get("Request-Id"))
+							return
+						}
+						require.Equal(t, http.StatusBadRequest, response.status, response.body)
+						assert.Contains(t, response.header.Get("Content-Type"), "application/json")
+						assert.Equal(t, tc.id, response.header.Get("Request-Id"))
+						assert.Equal(t, errorBody(tc.id), response.body)
+						assert.Zero(t, response.quota)
+					})
+				}
+			}
+		})
+	}
+}
+
 func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind string
@@ -90,8 +205,11 @@ func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 		stream     bool
 		protected  bool
 		duplicate  bool
+		headerID   string
 	}{
 		{name: "invalid request", status: http.StatusBadRequest, kind: "invalid_request_error"},
+		{name: "matching response ID", status: http.StatusBadRequest, kind: "invalid_request_error", headerID: "req_upstream"},
+		{name: "mismatched response ID", status: http.StatusBadRequest, kind: "invalid_request_error", headerID: "req_different"},
 		{name: "rate limit before SSE", status: http.StatusTooManyRequests, kind: "rate_limit_error", stream: true},
 		{name: "overload before SSE", status: 529, kind: "overloaded_error", stream: true},
 		{name: "sensitive upstream values", status: http.StatusBadRequest, kind: "invalid_request_error", protected: true},
@@ -112,6 +230,9 @@ func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 			}
 			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 				w.Header().Set("Content-Type", "application/json")
+				if tc.headerID != "" {
+					w.Header().Set("Request-Id", tc.headerID)
+				}
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, upstream)
 			}
@@ -127,7 +248,16 @@ func TestClaudeMessagesPreservesUpstreamError(t *testing.T) {
 				assert.NotContains(t, outcome.body, "debug")
 				return
 			}
-			assert.Equal(t, upstream, outcome.body)
+			if tc.headerID == "req_different" {
+				id := outcome.header.Get("Request-Id")
+				assert.True(t, common.ValidClaudeRequestID(id))
+				assert.NotEqual(t, "req_upstream", id)
+				assert.NotEqual(t, "req_different", id)
+				assert.Equal(t, strings.Replace(upstream, "req_upstream", id, 1), outcome.body)
+			} else {
+				assert.Equal(t, upstream, outcome.body)
+				assert.Equal(t, "req_upstream", outcome.header.Get("Request-Id"))
+			}
 		})
 	}
 }
@@ -445,4 +575,36 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+}
+
+func TestClaudeMessagesReusesChannelWithoutUserID(t *testing.T) {
+	h := newRelayHarness(t)
+	const modelName = "claude-opus-4-6"
+	for i := range 3 {
+		channel := h.newChannel(constant.ChannelTypeAnthropic, fmt.Sprintf("fixture-channel-%d", i))
+		channel.Models = modelName
+		if i == 0 {
+			h.install(t, channel)
+		} else {
+			require.NoError(t, channel.Insert())
+		}
+	}
+	model.InitChannelCache()
+	h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+		assert.False(t, gjson.Get(r.Body, "metadata.user_id").Exists())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
+	}
+	const body = `{"model":"claude-opus-4-6","max_tokens":32,"messages":[{"role":"user","content":"three channel affinity check"}]}`
+	for range 3 {
+		result := h.post(t, "/v1/messages", body)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+	}
+	sent := h.upstream.captured()
+	require.Len(t, sent, 3)
+	first := sent[0].Header.Get("X-Api-Key")
+	require.NotEmpty(t, first)
+	for _, req := range sent[1:] {
+		assert.Equal(t, first, req.Header.Get("X-Api-Key"))
+	}
 }

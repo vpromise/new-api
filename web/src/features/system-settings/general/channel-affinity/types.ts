@@ -17,7 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 export interface KeySource {
-  type: 'context_int' | 'context_string' | 'request_header' | 'gjson'
+  type:
+    | 'context_int'
+    | 'context_string'
+    | 'request_header'
+    | 'gjson'
+    | 'gjson_sha256'
   key?: string
   path?: string
 }
@@ -58,4 +63,8 @@ export interface ChannelAffinitySettings {
   'channel_affinity_setting.max_entries': number
   'channel_affinity_setting.default_ttl_seconds': number
   'channel_affinity_setting.rules': string
+}
+
+export function usesJsonPath(type: KeySource['type']) {
+  return type === 'gjson' || type === 'gjson_sha256'
 }

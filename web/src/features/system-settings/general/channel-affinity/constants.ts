@@ -114,6 +114,19 @@ export const RULE_TEMPLATES: Record<string, RuleTemplate> = {
     include_model_name: false,
     include_rule_name: true,
   },
+  claudePrompt: {
+    name: 'claude prompt',
+    model_regex: ['^claude-.*$'],
+    path_regex: ['^/v1/messages(/count_tokens)?$'],
+    key_sources: [{ type: 'gjson_sha256', path: 'messages.0.content' }],
+    value_regex: '',
+    ttl_seconds: 0,
+    session_mode: 'inherit',
+    skip_retry_on_failure: false,
+    include_using_group: true,
+    include_model_name: true,
+    include_rule_name: true,
+  },
 }
 
 export function makeUniqueName(

@@ -484,3 +484,48 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudePromptAffinityWithoutMetadata(t *testing.T) {
+	ctxFor := func(userID, tokenID int, path, body string) *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		ctx.Set("id", userID)
+		ctx.Set("token_id", tokenID)
+		return ctx
+	}
+	const path = "/v1/messages"
+	const group = "test-claude-prompt"
+	const modelName = "claude-sonnet-4-6"
+	const body = `{"messages":[{"role":"user","content":"private-test-prompt"}]}`
+	ctx := ctxFor(17, 42, path, body)
+	_, found := GetPreferredChannelByAffinity(ctx, modelName, group)
+	require.False(t, found)
+	meta, ok := getChannelAffinityMeta(ctx)
+	require.True(t, ok)
+	require.Equal(t, "claude prompt", meta.RuleName)
+	assert.Empty(t, meta.ParamTemplate)
+	assert.NotContains(t, meta.CacheKey, "private-test-prompt")
+	t.Cleanup(func() {
+		_, err := getChannelAffinityCache().DeleteMany([]string{meta.CacheKey})
+		assert.NoError(t, err)
+	})
+	RecordChannelAffinity(ctx, 2)
+	for _, next := range []*gin.Context{
+		ctxFor(17, 42, path, body), ctxFor(17, 42, path, body),
+		ctxFor(17, 42, path+"/count_tokens", body),
+		ctxFor(17, 42, path, `{"messages":[{"role":"user","content":"private-test-prompt"},{"role":"assistant","content":"ok"},{"role":"user","content":"again"}]}`),
+	} {
+		got, hit := GetPreferredChannelByAffinity(next, modelName, group)
+		require.True(t, hit)
+		assert.Equal(t, 2, got)
+	}
+	for _, next := range []*gin.Context{ctxFor(17, 43, path, body), ctxFor(18, 42, path, body), ctxFor(0, 0, path, body)} {
+		_, found := GetPreferredChannelByAffinity(next, modelName, group)
+		assert.False(t, found)
+	}
+	explicit := ctxFor(17, 42, path, `{"metadata":{"user_id":"existing-session"},"messages":[{"role":"user","content":"private-test-prompt"}]}`)
+	GetPreferredChannelByAffinity(explicit, modelName, group)
+	explicitMeta, ok := getChannelAffinityMeta(explicit)
+	require.True(t, ok)
+	assert.Equal(t, "claude cli trace", explicitMeta.RuleName)
+}

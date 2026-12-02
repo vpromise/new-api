@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -27,9 +28,15 @@ type claudeModelRecord struct {
 	CreatedAt   string          `json:"created_at"`
 	Lifecycle   string          `json:"lifecycle"`
 	Wire        json.RawMessage `json:"-"`
+	official    bool
 }
 
 func syncClaudeChannelCatalog(channel *model.Channel, settings *dto.ChannelOtherSettings) ([]string, error) {
+	// Routing selects a key independently for each request. A single key's
+	// model removals cannot safely change the shared routing abilities.
+	if channel.ChannelInfo.IsMultiKey {
+		return nil, errors.New("Claude model mirroring requires a single-key channel; configured models were preserved")
+	}
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
 		return nil, apiErr
@@ -105,35 +112,36 @@ func serveMirroredClaudeModels(c *gin.Context, name string) bool {
 		}
 		return true
 	}
+	groupFilter := clause.IN{Column: clause.Column{Table: "abilities", Name: "group"}, Values: groupValues(groups.ownerGroups)}
+	groupAbilities := model.DB.Model(&model.Ability{}).Where(groupFilter).Where("abilities.enabled = ?", true)
 	var channels []model.Channel
-	err = model.DB.Model(&model.Channel{}).
-		Select("channels.id", "channels.settings").
-		Joins("JOIN abilities ON channels.id = abilities.channel_id").
-		Where("channels.type = ? AND channels.status = ? AND abilities.enabled = ?", constant.ChannelTypeAnthropic, common.ChannelStatusEnabled, true).
-		Where(clause.IN{Column: clause.Column{Table: "abilities", Name: "group"}, Values: groupValues(groups.ownerGroups)}).
-		Distinct().Order("channels.id").Find(&channels).Error
-	if err != nil {
+	if err := model.DB.Model(&model.Channel{}).
+		Select("id", "settings", "channel_info").
+		Where("type = ? AND status = ? AND id IN (?)", constant.ChannelTypeAnthropic, common.ChannelStatusEnabled, groupAbilities.Select("channel_id")).
+		Order("id").Find(&channels).Error; err != nil {
 		common.WriteClaudeProtocolError(c, http.StatusInternalServerError, "Unable to load model catalog")
 		return true
 	}
-	channelIDs := make([]int, 0, len(channels))
+	catalogs := make(map[int]map[string]json.RawMessage)
+	mirrored := false
 	for _, channel := range channels {
-		channelIDs = append(channelIDs, channel.Id)
+		settings := channel.GetOtherSettings()
+		if settings.UpstreamModelUpdateMirrorEnabled {
+			mirrored = true
+			if !channel.ChannelInfo.IsMultiKey {
+				catalogs[channel.Id] = settings.ClaudeModelCatalog
+			}
+		}
+	}
+	if !mirrored {
+		return false
 	}
 	var abilities []model.Ability
-	if err := model.DB.Select("channel_id", "model").
-		Where("channel_id IN ? AND enabled = ?", channelIDs, true).
-		Where(clause.IN{Column: clause.Column{Name: "group"}, Values: groupValues(groups.ownerGroups)}).
-		Find(&abilities).Error; err != nil {
+	if err := groupAbilities.Select("abilities.channel_id", "abilities.model").
+		Joins("JOIN channels ON channels.id = abilities.channel_id").Where("channels.status = ?", common.ChannelStatusEnabled).
+		Order("abilities.channel_id").Find(&abilities).Error; err != nil {
 		common.WriteClaudeProtocolError(c, http.StatusInternalServerError, "Unable to load model catalog")
 		return true
-	}
-	enabled := make(map[int]map[string]bool)
-	for _, ability := range abilities {
-		if enabled[ability.ChannelId] == nil {
-			enabled[ability.ChannelId] = make(map[string]bool)
-		}
-		enabled[ability.ChannelId][ability.Model] = true
 	}
 	tokenModelLimitEnabled := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
 	tokenModelLimit, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
@@ -142,36 +150,64 @@ func serveMirroredClaudeModels(c *gin.Context, name string) bool {
 		settings, _ := model.GetUserSetting(c.GetInt("id"), false)
 		acceptUnsetRatioModel = settings.AcceptUnsetRatioModel
 	}
-	mirrored := false
 	entries := make(map[string]claudeModelRecord)
-	for _, channel := range channels {
-		settings := channel.GetOtherSettings()
-		if !settings.UpstreamModelUpdateMirrorEnabled {
+	for _, ability := range abilities {
+		id := ability.Model
+		if tokenModelLimitEnabled && !middleware.TokenModelLimitAllows(tokenModelLimit, id) {
 			continue
 		}
-		mirrored = true
-		for id, raw := range settings.ClaudeModelCatalog {
-			if _, seen := entries[id]; seen {
-				continue
-			}
-			// A snapshot can outlive an operator's per-channel capability edits.
-			// Use the live group abilities when deciding whether to expose it.
-			if !enabled[channel.Id][id] || (tokenModelLimitEnabled && !middleware.TokenModelLimitAllows(tokenModelLimit, id)) {
-				continue
-			}
-			if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(id) {
-				continue
-			}
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(id) {
+			continue
+		}
+		existing, seen := entries[id]
+		if seen && existing.official {
+			continue
+		}
+		if raw := catalogs[ability.ChannelId][id]; len(raw) != 0 {
 			var entry claudeModelRecord
-			if err := common.Unmarshal(raw, &entry); err != nil || entry.ID != id {
+			if common.Unmarshal(raw, &entry) == nil && entry.ID == id {
+				entry.Wire, entry.official = raw, true
+				entries[id] = entry
 				continue
 			}
-			entry.Wire = raw
-			entries[id] = entry
+		}
+		if !seen {
+			// Keep explicitly routed models discoverable across mixed channels
+			// and while a newly enabled mirror awaits its first complete catalog.
+			created := int64(1626777600)
+			if known, ok := openAIModelsMap[id]; ok {
+				created = int64(known.Created)
+			}
+			at := time.Unix(created, 0).UTC().Format(time.RFC3339)
+			wire, err := common.Marshal(dto.AnthropicModel{ID: id, DisplayName: id, Type: "model", CreatedAt: at})
+			if err != nil {
+				common.WriteClaudeProtocolError(c, http.StatusInternalServerError, "Unable to load model catalog")
+				return true
+			}
+			entries[id] = claudeModelRecord{ID: id, CreatedAt: at, Wire: wire}
 		}
 	}
-	if !mirrored {
-		return false
+	// When only an alias is authorized, present it as a directly accessible
+	// model without introducing a hidden ID into the response.
+	for id, entry := range entries {
+		if entry.CanonicalID == "" {
+			continue
+		}
+		if _, ok := entries[entry.CanonicalID]; ok {
+			continue
+		}
+		var record map[string]json.RawMessage
+		if err := common.Unmarshal(entry.Wire, &record); err != nil {
+			continue
+		}
+		delete(record, "canonical_id")
+		wire, err := common.Marshal(record)
+		if err != nil {
+			common.WriteClaudeProtocolError(c, http.StatusInternalServerError, "Unable to load model catalog")
+			return true
+		}
+		entry.CanonicalID, entry.Wire = "", wire
+		entries[id] = entry
 	}
 	common.ClaudeProtocolRequestID(c)
 	if name != "" {
@@ -180,18 +216,8 @@ func serveMirroredClaudeModels(c *gin.Context, name string) bool {
 			common.WriteClaudeProtocolError(c, http.StatusNotFound, "model: "+name)
 			return true
 		}
-		if entry.CanonicalID != "" {
-			if canonical, exists := entries[entry.CanonicalID]; exists {
-				entry = canonical
-			} else {
-				var record map[string]any
-				if common.Unmarshal(entry.Wire, &record) == nil {
-					record["id"] = entry.CanonicalID
-					delete(record, "canonical_id")
-					c.JSON(http.StatusOK, record)
-					return true
-				}
-			}
+		if canonical, ok := entries[entry.CanonicalID]; ok {
+			entry = canonical
 		}
 		c.Data(http.StatusOK, "application/json", entry.Wire)
 		return true

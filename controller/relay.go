@@ -167,6 +167,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
+	// Counting shares request policy and reporting with Messages, and ends
+	// before inference keepalives, quota reservation, and settlement.
+	if relayInfo.RelayMode == relayconstant.RelayModeClaudeCountTokens {
+		var inputTokens int64
+		inputTokens, newAPIError = relay.CountClaudeTokens(c, relayInfo)
+		if newAPIError != nil {
+			service.RecordRelayErrorLog(c, relayInfo.ChannelId, newAPIError, relayInfo)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
+		return
+	}
+
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
@@ -182,7 +195,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+	// A native Messages rejection must retain its HTTP status, even if the
+	// upstream takes longer than a heartbeat interval to return its headers.
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled &&
+		common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeAnthropic {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
@@ -292,21 +308,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 
 // CountClaudeTokens forwards Anthropic's token-counting utility endpoint.
 func CountClaudeTokens(c *gin.Context) {
-	request, err := helper.GetAndValidateClaudeRequest(c)
-	if err != nil {
-		common.WriteClaudeProtocolError(c, http.StatusBadRequest, common.MaskSensitiveInfo(err.Error(), common.UpstreamAddresses(c)...))
-		return
-	}
-
-	info := relaycommon.GenRelayInfoClaude(c, request)
-	inputTokens, apiErr := relay.CountClaudeTokens(c, info)
-	if apiErr != nil {
-		service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
-		writeClaudeRelayError(c, apiErr)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
+	Relay(c, types.RelayFormatClaude)
 }
 
 func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
@@ -316,10 +318,8 @@ func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
 	if body := service.ClaudeUpstreamErrorBody(apiErr, upstreamURLs, channelKey); body != nil {
 		if requestID := service.ClaudeUpstreamRequestID(apiErr); requestID != "" {
 			c.Header("Request-Id", requestID)
-		} else {
-			if updated, err := ojson.SetBytes(body, "request_id", common.ClaudeProtocolRequestID(c)); err == nil {
-				body = updated
-			}
+		} else if updated, err := ojson.SetBytes(body, "request_id", common.ClaudeProtocolRequestID(c)); err == nil {
+			body = updated
 		}
 		c.Data(apiErr.StatusCode, "application/json; charset=utf-8", body)
 		return

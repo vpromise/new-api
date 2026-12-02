@@ -1238,6 +1238,7 @@ func (channel *Channel) SaveModelMirror(settings dto.ChannelOtherSettings, model
 			return err
 		}
 		if current.Models != channel.Models || current.OtherSettings != channel.OtherSettings ||
+			current.ChannelInfo.IsMultiKey != channel.ChannelInfo.IsMultiKey ||
 			current.Type != channel.Type || current.Key != channel.Key || current.GetBaseURL() != channel.GetBaseURL() ||
 			!reflect.DeepEqual(current.HeaderOverride, channel.HeaderOverride) ||
 			!reflect.DeepEqual(current.ModelMapping, channel.ModelMapping) || !reflect.DeepEqual(current.Setting, channel.Setting) {

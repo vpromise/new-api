@@ -58,7 +58,7 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 	case types.RelayFormatOpenAIResponses:
 		return mode == relayconstant.RelayModeResponses
 	case types.RelayFormatClaude:
-		return true
+		return mode != relayconstant.RelayModeClaudeCountTokens
 	case types.RelayFormatGemini:
 		return strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")
 	}

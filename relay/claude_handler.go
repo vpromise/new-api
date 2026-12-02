@@ -164,6 +164,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if info.ChannelType == constant.ChannelTypeAnthropic && !c.Writer.Written() {
 			if id := httpResp.Header.Get("Request-Id"); common.ValidClaudeRequestID(id) {
 				c.Header("Request-Id", id)
+			} else if info.IsStream {
+				common.ClaudeProtocolRequestID(c)
 			}
 		}
 	}
@@ -183,6 +185,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *types.NewAPIError) {
 	info.InitChannelMeta(c)
 	info.IsStream = false
+	finishReply := requestplugin.Reply(c, types.RelayFormatClaude, info)
+	defer finishReply()
 	if info.ChannelType != constant.ChannelTypeAnthropic || info.ApiKey == "" {
 		return 0, types.NewErrorWithStatusCode(errors.New("no native Anthropic channel with an available key"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable)
 	}
@@ -190,11 +194,15 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 		return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
 	}
 
+	// The request hook may reject a count. Its generation-effort setting is
+	// only applied by inference adapters.
+	if _, apiErr := requestplugin.Request(c, info, ""); apiErr != nil {
+		return 0, apiErr
+	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
 		return 0, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest)
 	}
-	var body io.Reader = common.NewReplayableBodyReader(storage)
 	if info.IsModelMapped {
 		raw, err := storage.Bytes()
 		if err != nil {
@@ -204,12 +212,19 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 		if err != nil {
 			return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
 		}
-		replayable, closer, err := relaycommon.NewOutboundJSONBody(mapped)
+		storage, err = common.CreateBodyStorage(mapped)
 		if err != nil {
 			return 0, types.NewError(err, types.ErrorCodeConvertRequestFailed)
 		}
+		defer storage.Close()
+	}
+	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	body, closer, apiErr := requestplugin.StoredJSON(c, info, storage, passThrough)
+	if apiErr != nil {
+		return 0, apiErr
+	}
+	if closer != nil {
 		defer closer.Close()
-		body = replayable
 	}
 
 	resp, err := channel.DoApiRequest(&claude.Adaptor{}, c, info, body)

@@ -50,6 +50,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import { policyLabel } from '../../request-policies/policy-label'
+import { usesJsonPath } from './types'
 import type { AffinityRule, CacheStats, SessionMode } from './types'
 
 interface SessionRulesTableProps {
@@ -142,11 +143,11 @@ export function SessionRulesTable(props: SessionRulesTableProps) {
                   <TruncatedCell
                     tabIndex={0}
                     tooltipContent={
-                      source.type === 'gjson' ? source.path : source.key
+                      usesJsonPath(source.type) ? source.path : source.key
                     }
                   >
                     <code>
-                      {source.type === 'gjson' ? source.path : source.key}
+                      {usesJsonPath(source.type) ? source.path : source.key}
                     </code>
                   </TruncatedCell>
                 </div>

@@ -41,31 +41,27 @@ func TestConvertClaudeRequestTreatsZeroMaxTokensAsUnset(t *testing.T) {
 	assert.Equal(t, uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(req.Model)), *converted.MaxTokens)
 }
 
-func TestConvertNativeClaudeRequestPreservesZeroMaxTokens(t *testing.T) {
-	zero := uint(0)
+func TestConvertNativeClaudeRequestPreservesMaxTokens(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		RelayFormat: types.RelayFormatClaude,
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic},
 	}
-	const model = "claude-opus-5-5"
 	for _, tt := range []struct {
 		name      string
 		maxTokens *uint
-		want      uint
 	}{
-		{name: "cache prewarm", maxTokens: &zero, want: 0},
-		{name: "omitted", want: uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(model))},
+		{name: "cache prewarm", maxTokens: common.GetPointer(uint(0))},
+		{name: "omitted"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			request := &dto.ClaudeRequest{Model: model, MaxTokens: tt.maxTokens}
+			request := &dto.ClaudeRequest{Model: "claude-opus-5-5", MaxTokens: tt.maxTokens}
 			out, err := (&Adaptor{}).ConvertClaudeRequest(nil, info, request)
 			require.NoError(t, err)
 			body, err := common.Marshal(out)
 			require.NoError(t, err)
 			var forwarded dto.ClaudeRequest
 			require.NoError(t, common.Unmarshal(body, &forwarded))
-			require.NotNil(t, forwarded.MaxTokens)
-			require.Equal(t, tt.want, *forwarded.MaxTokens)
+			require.Equal(t, tt.maxTokens, forwarded.MaxTokens)
 		})
 	}
 }

@@ -47,6 +47,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { SettingsSwitchField } from '../../components/settings-form-layout'
 import { policyLabel } from '../../request-policies/policy-label'
 import { RULE_TEMPLATES } from './constants'
+import { usesJsonPath } from './types'
 import type { AffinityRule, KeySource, SessionMode } from './types'
 
 type KeySourceRow = KeySource & {
@@ -58,6 +59,7 @@ const KEY_SOURCE_TYPES = [
   'context_string',
   'request_header',
   'gjson',
+  'gjson_sha256',
 ] as const
 
 const CONTEXT_KEY_PRESETS = [
@@ -98,7 +100,8 @@ function normalizeStringList(text: string): string[] {
 
 function normalizeKeySource(src: Partial<KeySource>): KeySource {
   const type = (src?.type || 'gjson') as KeySource['type']
-  if (type === 'gjson') return { ...src, type, key: '', path: src?.path || '' }
+  if (usesJsonPath(type))
+    return { ...src, type, key: '', path: src?.path || '' }
   return { ...src, type, key: src?.key || '', path: '' }
 }
 
@@ -207,7 +210,7 @@ export function RuleEditorDialog(props: Props) {
 
     const validKeySources = keySources
       .map(({ rowId: _, ...source }) => normalizeKeySource(source))
-      .filter((s) => s.type && (s.type === 'gjson' ? s.path : s.key))
+      .filter((s) => s.type && (usesJsonPath(s.type) ? s.path : s.key))
     if (validKeySources.length === 0) {
       toast.error(t('At least one valid key source is required'))
       return
@@ -402,14 +405,16 @@ export function RuleEditorDialog(props: Props) {
                 <Input
                   className='min-w-0 flex-1'
                   placeholder={
-                    src.type === 'gjson'
+                    usesJsonPath(src.type)
                       ? 'metadata.conversation_id'
                       : 'user_id'
                   }
-                  value={src.type === 'gjson' ? src.path || '' : src.key || ''}
+                  value={
+                    usesJsonPath(src.type) ? src.path || '' : src.key || ''
+                  }
                   onChange={(e) => {
                     const next = [...keySources]
-                    if (src.type === 'gjson') {
+                    if (usesJsonPath(src.type)) {
                       next[idx] = { ...src, path: e.target.value }
                     } else {
                       next[idx] = { ...src, key: e.target.value }

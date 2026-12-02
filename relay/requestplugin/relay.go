@@ -392,6 +392,39 @@ func Egress(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.New
 	return settle(c, outcome)
 }
 
+// StoredJSON applies a channel attempt's hooks to an already-encoded upstream
+// body. The original storage stays replayable when there are no edits.
+func StoredJSON(c *gin.Context, info *relaycommon.RelayInfo, storage common.BodyStorage, passThrough bool) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	if planOf(c) == nil {
+		return common.NewReplayableBodyReader(storage), nil, nil
+	}
+	if passThrough {
+		if apiErr := PassThrough(c, info, storage); apiErr != nil {
+			return nil, nil, apiErr
+		}
+		return common.NewReplayableBodyReader(storage), nil, nil
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil, nil, storeBodyError(err)
+	}
+	body, apiErr := Outbound(c, info, raw)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+	if apiErr := Egress(c, info, body); apiErr != nil {
+		return nil, nil, apiErr
+	}
+	if bytes.Equal(body, raw) {
+		return common.NewReplayableBodyReader(storage), nil, nil
+	}
+	reader, closer, err := relaycommon.NewOutboundJSONBody(body)
+	if err != nil {
+		return nil, nil, storeBodyError(err)
+	}
+	return reader, closer, nil
+}
+
 // PassThrough runs the attempt stages of a channel attempt whose upstream
 // body no effect can change: the stored client body of a pass-through
 // channel, or a body that is not JSON (storage nil). Each late ingress and

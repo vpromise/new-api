@@ -3,7 +3,7 @@ package operation_setting
 import "github.com/QuantumNous/new-api/setting/config"
 
 type ChannelAffinityKeySource struct {
-	Type string `json:"type"` // context_int, context_string, request_header, gjson
+	Type string `json:"type"` // context_int, context_string, request_header, gjson, gjson_sha256
 	Key  string `json:"key,omitempty"`
 	Path string `json:"path,omitempty"`
 }
@@ -150,6 +150,18 @@ var channelAffinitySetting = ChannelAffinitySetting{
 			IncludeUsingGroup:     true,
 			IncludeRuleName:       true,
 			UserAgentInclude:      nil,
+		},
+		{
+			Name:       "claude prompt",
+			ModelRegex: []string{"^claude-.*$"},
+			PathRegex:  []string{"^/v1/messages(/count_tokens)?$"},
+			KeySources: []ChannelAffinityKeySource{
+				{Type: "gjson_sha256", Path: "messages.0.content"},
+			},
+			SessionMode:       "inherit",
+			IncludeUsingGroup: true,
+			IncludeModelName:  true,
+			IncludeRuleName:   true,
 		},
 	},
 }

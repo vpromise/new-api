@@ -555,7 +555,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.String())
 	}
 
-	if info.IsStream {
+	if info.IsStream && !(info.RelayFormat == types.RelayFormatClaude && info.ChannelType == appconstant.ChannelTypeAnthropic) {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()

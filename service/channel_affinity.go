@@ -1,7 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"hash/fnv"
+	"io"
 	"maps"
 	"strconv"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -309,7 +313,7 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 			return ""
 		}
 		return strings.TrimSpace(c.Request.Header.Get(src.Key))
-	case "gjson":
+	case "gjson", "gjson_sha256":
 		if src.Path == "" {
 			return ""
 		}
@@ -324,6 +328,19 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 		res := values[0]
 		if !res.Exists() {
 			return ""
+		}
+		if src.Type == "gjson_sha256" {
+			userID := common.GetContextKeyInt(c, constant.ContextKeyUserId)
+			tokenID := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
+			if userID <= 0 || res.Type == ojson.Null || res.Raw == "" {
+				return ""
+			}
+			// Bind identical prompts within this caller's token. Only the digest
+			// can enter the affinity cache or its diagnostic metadata.
+			digest := sha256.New()
+			io.WriteString(digest, strconv.Itoa(userID)+":"+strconv.Itoa(tokenID)+":")
+			io.WriteString(digest, res.Raw)
+			return hex.EncodeToString(digest.Sum(nil))
 		}
 		switch res.Type {
 		case ojson.String, ojson.Number, ojson.True, ojson.False:

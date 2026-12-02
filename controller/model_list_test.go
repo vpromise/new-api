@@ -751,6 +751,98 @@ func TestClaudeMirrorRetainsConcurrentRoutingEdits(t *testing.T) {
 			newer.UpstreamModelUpdateLastCheckTime = 42
 			require.NoError(t, ch.SaveModelMirror(newer, added))
 			require.Error(t, stale.SaveModelMirror(settings, added))
+			// A single-key response already in flight cannot replace the models
+			// after the administrator switches the channel to multi-key mode.
+			singleKey := ch
+			multi := ch.ChannelInfo
+			multi.IsMultiKey = true
+			require.NoError(t, db.Model(&ch).UpdateColumn("channel_info", multi).Error)
+			require.Error(t, singleKey.SaveModelMirror(newer, "claude-incorrect"))
+			require.NoError(t, db.First(&ch, ch.Id).Error)
+			assert.Equal(t, added, ch.Models)
 		})
 	}
+}
+
+func TestClaudeCatalogCombinesVisibleChannelAbilities(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			previous := operation_setting.SelfUseModeEnabled
+			t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previous })
+			operation_setting.SelfUseModeEnabled = true
+			const alias, canonical, manual = "claude-alias", "claude-dated", "claude-manual"
+			for _, tc := range []struct {
+				group, models string
+				mirror        bool
+				records       map[string]common.RawMessage
+			}{
+				{"default", alias + "," + canonical, true, map[string]common.RawMessage{
+					alias:     common.RawMessage(`{"id":"claude-alias","canonical_id":"claude-dated","type":"model","lifecycle":"active"}`),
+					canonical: common.RawMessage(`{"id":"claude-dated","type":"model","lifecycle":"active"}`),
+				}},
+				{"default", manual, false, nil},
+				{"default", "claude-pending", true, nil},
+				{"private", "claude-private", false, nil},
+			} {
+				ch := model.Channel{Type: constant.ChannelTypeAnthropic, Group: tc.group, Models: tc.models, Status: common.ChannelStatusEnabled}
+				ch.SetOtherSettings(dto.ChannelOtherSettings{UpstreamModelUpdateMirrorEnabled: tc.mirror, ClaudeModelCatalog: tc.records})
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			request := func(name string, limit map[string]bool) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(rec)
+				ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "default")
+				if limit != nil {
+					common.SetContextKey(ctx, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(ctx, constant.ContextKeyTokenModelLimit, limit)
+				}
+				if name == "" {
+					ListModels(ctx, constant.ChannelTypeAnthropic)
+				} else {
+					ctx.Params = gin.Params{{Key: "model", Value: name}}
+					RetrieveModel(ctx, constant.ChannelTypeAnthropic)
+				}
+				return rec
+			}
+			rec := request("", nil)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Contains(t, rec.Body.String(), manual)
+			assert.Contains(t, rec.Body.String(), canonical)
+			assert.Contains(t, rec.Body.String(), "claude-pending")
+			assert.NotContains(t, rec.Body.String(), "claude-private")
+			assert.NotContains(t, rec.Body.String(), alias)
+			assert.Equal(t, http.StatusOK, request(manual, nil).Code)
+			assert.Equal(t, http.StatusNotFound, request("claude-private", nil).Code)
+			for _, name := range []string{"", alias} {
+				rec := request(name, map[string]bool{alias: true})
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Contains(t, rec.Body.String(), alias)
+				assert.NotContains(t, rec.Body.String(), canonical)
+				assert.NotContains(t, rec.Body.String(), manual)
+			}
+			assert.Equal(t, http.StatusNotFound, request(canonical, map[string]bool{alias: true}).Code)
+		})
+	}
+}
+
+func TestClaudeMirrorMultiKeyPreservesRoutingAbilities(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	channel := model.Channel{Type: constant.ChannelTypeAnthropic, Group: "default", Key: "one\ntwo", Models: "claude-a,claude-b", Status: common.ChannelStatusEnabled}
+	channel.ChannelInfo.IsMultiKey = true
+	settings := dto.ChannelOtherSettings{UpstreamModelUpdateMirrorEnabled: true, UpstreamModelUpdateAutoSyncEnabled: true}
+	channel.SetOtherSettings(settings)
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
+	changed, _, err := checkAndPersistChannelUpstreamModelUpdates(&channel, &settings, true, true)
+	require.ErrorContains(t, err, "single-key")
+	assert.False(t, changed)
+	var ids []string
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", channel.Id).Pluck("model", &ids).Error)
+	assert.ElementsMatch(t, []string{"claude-a", "claude-b"}, ids)
 }

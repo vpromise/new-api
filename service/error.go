@@ -106,12 +106,13 @@ func ParseClaudeUpstreamError(body []byte, status int, headers ...http.Header) *
 	}
 	apiErr := types.WithClaudeError(response.Error, status)
 	upstream := &claudeUpstreamError{error: apiErr.Err, body: body}
+	var headerID string
 	if len(headers) > 0 {
-		headerID := headers[0].Get("Request-Id")
-		bodyID := ojson.GetBytes(body, "request_id").String()
-		if common.ValidClaudeRequestID(bodyID) && (headerID == "" || headerID == bodyID) {
-			upstream.requestID = bodyID
-		}
+		headerID = headers[0].Get("Request-Id")
+	}
+	bodyID := ojson.GetBytes(body, "request_id")
+	if bodyID.Type == ojson.String && common.ValidClaudeRequestID(bodyID.Str) && (headerID == "" || headerID == bodyID.Str) {
+		upstream.requestID = bodyID.Str
 	}
 	apiErr.Err = upstream
 	return apiErr
@@ -123,8 +124,7 @@ type claudeUpstreamError struct {
 	requestID string
 }
 
-// ClaudeUpstreamRequestID returns the native envelope ID if it agrees with
-// the upstream header when present.
+// ClaudeUpstreamRequestID returns the envelope ID if it agrees with any upstream header.
 func ClaudeUpstreamRequestID(apiErr *types.NewAPIError) string {
 	var upstream *claudeUpstreamError
 	if errors.As(apiErr, &upstream) {

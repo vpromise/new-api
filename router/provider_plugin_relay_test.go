@@ -2075,6 +2075,68 @@ export function outbound(ctx, req) {
 	assert.Equal(t, "door", gjson.Get(errorLog.Other, `admin_info.request_plugins.0.instance`).Str)
 }
 
+func TestClaudeCountTokensRunsRequestPlugins(t *testing.T) {
+	h := newRelayHarness(t)
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-count", name: "Count fixture", version: "1.0.0", author: {name: "Test"}};
+export function ingress(ctx, req) {
+  if (ctx.config.bound) return {action:"continue"};
+  if (req.body.messages[0].content === "ingress-block") return {action: "reject", code: "denied", message: "count ingress fixture"};
+  if (req.body.messages[0].content === "original") return {action: "continue", effects: [{type:"json.patch",ops:[{op:"replace",path:"/messages/0/content",value:"changed"}]}]};
+  return {action: "continue"};
+}
+export function request(ctx, req) {
+  if (ctx.config.bound && req.body.messages[0].content === "request-block") return {action: "reject", code: "denied", message: "count request fixture"};
+  return {action: "continue"};
+}
+export function outbound(ctx, req) {
+  if (!ctx.config.bound) return {action:"continue"};
+  return {action:"continue",effects:[{type:"header.patch",set:{"X-Count-Fixture":"outbound"}}]};
+}
+export function egress(ctx, req) {
+  if (ctx.config.bound && req.body.messages[0].content === "egress-block" && req.body.model === "claude-count-fixture") return {action: "reject", code: "denied", message: "count egress fixture"};
+  return {action: "continue"};
+}`)
+	setInstances := func(raw string) {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: raw}))
+	}
+	setInstances(`[
+		{"id":"count-policy","name":"Count fixture","plugin":"rp-count","enabled":true,"global":true,"config":{}},
+		{"id":"count-bound","name":"Channel count fixture","plugin":"rp-count","enabled":true,"config":{"bound":true}}
+	]`)
+	t.Cleanup(func() { setInstances("[]") })
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) { _, _ = io.WriteString(w, `{"input_tokens":17}`) }
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture-key")
+	ch.ModelMapping = common.GetPointer(`{"` + relayTestModel + `":"claude-count-fixture"}`)
+	for _, passThrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passThrough), func(t *testing.T) {
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: passThrough, RequestPlugins: []string{"count-bound"}})
+			h.install(t, ch)
+			for _, stage := range []string{"ingress", "request", "egress"} {
+				h.upstream.reset()
+				result := h.post(t, constant.ClaudeCountTokensPath, fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, relayTestModel, stage+"-block"))
+				assert.Equal(t, http.StatusBadRequest, result.status)
+				assert.Contains(t, result.body, "count "+stage+" fixture")
+				assert.Empty(t, h.upstream.captured())
+				assert.Zero(t, result.quota)
+			}
+			h.upstream.reset()
+			result := h.post(t, constant.ClaudeCountTokensPath, `{"model":"`+relayTestModel+`","messages":[{"role":"user","content":"original"}],"fixture_extension":true}`)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.JSONEq(t, `{"input_tokens":17}`, result.body)
+			assert.Zero(t, result.quota)
+			assert.Zero(t, result.log.Id)
+			sent := h.upstream.captured()
+			require.Len(t, sent, 1)
+			assert.JSONEq(t, `{"model":"claude-count-fixture","messages":[{"role":"user","content":"changed"}],"fixture_extension":true}`, sent[0].Body)
+			if passThrough {
+				assert.Empty(t, sent[0].Header.Get("X-Count-Fixture"))
+			} else {
+				assert.Equal(t, "outbound", sent[0].Header.Get("X-Count-Fixture"))
+			}
+		})
+	}
+}
+
 // The channel's own settings win over request plugins: its param override
 // runs after the outbound stage and its header override after the plugin
 // headers. Egress checks the body the upstream receives, and the record marks

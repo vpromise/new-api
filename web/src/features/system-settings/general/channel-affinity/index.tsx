@@ -257,6 +257,15 @@ export function ChannelAffinitySection(props: Props) {
                     >
                       Claude CLI
                     </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => {
+                        setEditingRule(null)
+                        setRuleTemplateKey('claudePrompt')
+                        setRuleEditorOpen(true)
+                      }}
+                    >
+                      Claude Messages
+                    </DropdownMenuItem>
                   </DropdownMenuGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
