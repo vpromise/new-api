@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -157,4 +159,31 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 	t.Cleanup(func() {
 		common.DebugEnabled = oldDebug
 	})
+}
+
+func TestClaudeChannelErrorRedactsInternalDiagnostics(t *testing.T) {
+	const key = "fixture-bare-credential"
+	const address = "http://fixture-upstream.invalid"
+	for _, test := range []struct{ name, body string }{
+		{"message", `{"type":"error","error":{"type":"invalid_request_error","message":"echo fixture-bare-\u0063redential from http://fixture-upstream.invalid"}}`},
+		{"type", `{"type":"error","error":{"type":"bad-fixture-bare-credential","message":"failed"}}`},
+		{"foreign envelope", `{"error":{"message":"echo fixture-bare-\u0063redential"}}`},
+		{"plain text", "failed: " + key + " at " + address},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, key)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, address)
+			apiErr := ClaudeRelayErrorHandler(c, &http.Response{
+				StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(test.body)),
+			})
+			require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			require.Nil(t, ClaudeUpstreamErrorBody(apiErr, []string{address}, key))
+			for _, diagnostic := range []string{apiErr.Error(), string(apiErr.GetErrorCode()), apiErr.MaskSensitiveErrorWithStatusCode(), fmt.Sprint(apiErr.RelayError)} {
+				require.NotContains(t, diagnostic, key)
+				require.NotContains(t, diagnostic, "fixture-upstream.invalid")
+			}
+		})
+	}
 }

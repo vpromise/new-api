@@ -52,6 +52,8 @@ const (
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"
 	MsgRelayRequestRejected              = "relay.request_rejected"
 	MsgRelayRequestPluginFailed          = "relay.request_plugin_failed"
+	MsgRelayNativePromptConflict         = "relay.native_prompt_conflict"
+	MsgRelayRedactedUpstreamStatus       = "relay.redacted_upstream_status"
 	MsgRelayResponseRejected             = "relay.response_rejected"
 )
 

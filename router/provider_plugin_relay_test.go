@@ -2090,6 +2090,7 @@ export function request(ctx, req) {
 }
 export function outbound(ctx, req) {
   if (!ctx.config.bound) return {action:"continue"};
+  if (req.body.messages[0].content === "outbound-edit") return {action:"continue",effects:[{type:"json.patch",ops:[{op:"add",path:"/system",value:"plugin instructions"}]}]};
   return {action:"continue",effects:[{type:"header.patch",set:{"X-Count-Fixture":"outbound"}}]};
 }
 export function egress(ctx, req) {
@@ -2135,6 +2136,26 @@ export function egress(ctx, req) {
 			}
 		})
 	}
+	t.Run("native prompt preservation", func(t *testing.T) {
+		t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+		ch.SetSetting(dto.ChannelSettings{RequestPlugins: []string{"count-bound"}})
+		h.install(t, ch)
+		headers := http.Header{"Content-Type": {"application/json"}, "X-Api-Key": {relayTestToken}, "Anthropic-Version": {"2023-06-01"}}
+		for _, text := range []string{"original", "outbound-edit", "unchanged"} {
+			h.upstream.reset()
+			body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":%q}]}`, relayTestModel, text)
+			response := h.sendWithHeaders(t, constant.ClaudeCountTokensPath, body, headers)
+			if text == "unchanged" {
+				require.Equal(t, http.StatusOK, response.status, response.body)
+				require.Len(t, h.upstream.captured(), 1)
+				assert.Equal(t, "outbound", h.upstream.captured()[0].Header.Get("X-Count-Fixture"))
+			} else {
+				assert.Equal(t, http.StatusInternalServerError, response.status, response.body)
+				assert.Empty(t, h.upstream.captured())
+				assert.Zero(t, response.quota)
+			}
+		}
+	})
 }
 
 // The channel's own settings win over request plugins: its param override

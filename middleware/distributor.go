@@ -135,8 +135,7 @@ func Distribute() func(c *gin.Context) {
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
 				}
-				if selectErr.NoAvailableChannel && common.IsClaudeMessagePath(c.Request.URL.Path) &&
-					!claudeModelConfigured(c, usingGroup, modelRequest.Model) {
+				if selectErr.NoAvailableChannel && selectErr.StatusCode == http.StatusNotFound && common.IsClaudeMessagePath(c.Request.URL.Path) {
 					abortWithOpenAiMessage(c, http.StatusNotFound, "model: "+modelRequest.Model)
 					return
 				}
@@ -806,15 +805,4 @@ func extractModelNameFromGeminiPath(path string) string {
 
 	// 返回模型名部分
 	return path[startIndex : startIndex+colonIndex]
-}
-
-// claudeModelConfigured includes disabled abilities, which can distinguish
-// an unknown model from a supported model whose channel is temporarily down.
-func claudeModelConfigured(c *gin.Context, group, modelName string) bool {
-	groups := []string{group}
-	if group == "auto" {
-		groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
-	}
-	configured, err := model.HasModelAbility(groups, modelName)
-	return err != nil || configured
 }

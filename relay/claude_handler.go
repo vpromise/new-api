@@ -53,7 +53,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 	adaptor.Init(info)
 
-	if info.ChannelSetting.SystemPrompt != "" {
+	if info.ChannelSetting.SystemPrompt != "" && !(info.ChannelType == constant.ChannelTypeAnthropic && common.ClaudeNativeAPICompatibility()) {
 		if request.System == nil {
 			request.SetStringSystem(info.ChannelSetting.SystemPrompt)
 		} else if info.ChannelSetting.SystemPromptOverride {
@@ -122,9 +122,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 		// apply param override
 		if len(info.ParamOverride) > 0 {
+			before := jsonData
 			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
+			}
+			if newAPIError = relaycommon.CheckNativeClaudePrompt(c, before, jsonData); newAPIError != nil {
+				return newAPIError
 			}
 		}
 		if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
@@ -153,7 +157,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
 		if httpResp.StatusCode != http.StatusOK {
 			if info.ChannelType == constant.ChannelTypeAnthropic {
-				newAPIError = service.ClaudeRelayErrorHandler(c.Request.Context(), httpResp)
+				newAPIError = service.ClaudeRelayErrorHandler(c, httpResp)
 			} else {
 				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			}
@@ -237,7 +241,7 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if resp.StatusCode != http.StatusOK {
 		if err == nil && len(raw) <= maxResponseBytes {
-			if apiErr := service.ParseClaudeUpstreamError(raw, resp.StatusCode, resp.Header); apiErr != nil {
+			if apiErr := service.ParseClaudeChannelError(c, raw, resp.StatusCode, resp.Header); apiErr != nil {
 				return 0, apiErr
 			}
 		}

@@ -44,6 +44,8 @@ relay.retry_no_available_channel: "分組 {{.Group}} 下模型 {{.Model}} 的可
 relay.access_token_unsupported: "暫不支援使用 access token"
 relay.request_rejected: "請求被策略拒絕"
 relay.request_plugin_failed: "請求處理插件執行失敗"
+relay.native_prompt_conflict: "代理設定嘗試修改 Claude 原生請求的提示詞，已中止轉送"
+relay.redacted_upstream_status: "上游傳回 HTTP {{.Status}}"
 relay.response_rejected: "回覆被策略中止"
 
 # Emails and the name of the token created at registration

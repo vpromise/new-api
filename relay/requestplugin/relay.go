@@ -98,6 +98,9 @@ func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (
 	if read.body == nil || bytes.Equal(outcome.Body, read.body) {
 		return false, steps, outcome.Record, nil
 	}
+	if apiErr := relaycommon.CheckNativeClaudePrompt(c, read.body, outcome.Body); apiErr != nil {
+		return false, steps, outcome.Record, apiErr
+	}
 	if err := read.replace(c, outcome.Body); err != nil {
 		return false, steps, outcome.Record, storeBodyError(err)
 	}
@@ -364,6 +367,9 @@ func Outbound(c *gin.Context, info *relaycommon.RelayInfo, body []byte) ([]byte,
 		info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
 		info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
 		if apiErr := settle(c, outcome); apiErr != nil {
+			return nil, apiErr
+		}
+		if apiErr := relaycommon.CheckNativeClaudePrompt(c, call.Body, outcome.Body); apiErr != nil {
 			return nil, apiErr
 		}
 		call.Body, call.Headers = outcome.Body, outcome.Headers

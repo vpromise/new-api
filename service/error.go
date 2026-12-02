@@ -12,9 +12,12 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -118,6 +121,43 @@ func ParseClaudeUpstreamError(body []byte, status int, headers ...http.Header) *
 	return apiErr
 }
 
+// ParseClaudeChannelError also protects internal consumers of errors, including
+// retry diagnostics and persistent logs, before the response reaches a writer.
+func ParseClaudeChannelError(ctx context.Context, body []byte, status int, header http.Header) *types.NewAPIError {
+	apiErr := ParseClaudeUpstreamError(body, status, header)
+	c, ok := ctx.(*gin.Context)
+	if !ok || c == nil {
+		return apiErr
+	}
+	key := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+	addresses := common.UpstreamAddresses(c)
+	if apiErr != nil {
+		original := apiErr.RelayError.(types.ClaudeError)
+		clean := original
+		if key != "" {
+			clean.Message = strings.ReplaceAll(clean.Message, key, "***")
+		}
+		clean.Message = common.MaskSensitiveInfo(clean.Message, addresses...)
+		if (key != "" && strings.Contains(clean.Type, key)) || common.MaskSensitiveInfo(clean.Type, addresses...) != clean.Type {
+			clean.Type = common.ClaudeProtocolErrorType(status)
+		}
+		if clean != original {
+			return types.WithClaudeError(clean, status)
+		}
+		return apiErr
+	}
+	// The generic fallback can log unrecognized bodies verbatim. Check both
+	// their wire text and decoded JSON strings (including duplicate keys).
+	raw := string(body)
+	if (key != "" && strings.Contains(raw, key)) || common.MaskSensitiveInfo(raw, addresses...) != raw ||
+		(json.Valid(body) && !safeClaudeUpstreamJSON(ojson.ParseBytes(body), addresses, key)) {
+		return types.WithClaudeError(types.ClaudeError{
+			Type: common.ClaudeProtocolErrorType(status), Message: i18n.T(c, i18n.MsgRelayRedactedUpstreamStatus, map[string]any{"Status": status}),
+		}, status)
+	}
+	return nil
+}
+
 type claudeUpstreamError struct {
 	error
 	body      []byte
@@ -174,7 +214,7 @@ func relayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	}
 	CloseResponseBodyGracefully(resp)
 	if nativeClaude {
-		if claudeError := ParseClaudeUpstreamError(responseBody, resp.StatusCode, resp.Header); claudeError != nil {
+		if claudeError := ParseClaudeChannelError(ctx, responseBody, resp.StatusCode, resp.Header); claudeError != nil {
 			return claudeError
 		}
 	}

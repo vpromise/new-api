@@ -574,3 +574,14 @@ func TestClaudeThinkingTokensMapToOpenAIReasoningTokens(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeNativeSSEFrameDelimiter(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	const data = `{"type":"message_stop"}`
+	for range 2 {
+		helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: "message_stop"}, data)
+	}
+	assert.Equal(t, strings.Repeat("event: message_stop\ndata: "+data+"\n\n", 2), w.Body.String())
+}

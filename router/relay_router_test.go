@@ -109,7 +109,7 @@ func TestNativeClaudeMessagesReturnsUpstreamValidation(t *testing.T) {
 			h := newRelayHarness(t)
 			ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture-channel-key")
 			ch.Models = modelID
-			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: passthrough})
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: passthrough, SystemPrompt: "channel fixture instructions", SystemPromptOverride: true})
 			h.install(t, ch)
 			h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
 				var id string
@@ -154,6 +154,8 @@ func TestNativeClaudeMessagesReturnsUpstreamValidation(t *testing.T) {
 				name, fields, messages, id string
 			}{
 				{"regular", maxTokens, user, ""},
+				{"caller system", maxTokens + `,"system":"caller only"`, user, ""},
+				{"caller system blocks", maxTokens + `,"system":[{"type":"text","text":"caller only"}]`, user, ""},
 				{"unknown beta", maxTokens, user, "req_fixture_beta"},
 				{"missing max_tokens", "", user, "req_fixture_missing"},
 				{"manual zero budget", maxTokens + zero, user, "req_fixture_zero"},
@@ -606,5 +608,38 @@ func TestClaudeMessagesReusesChannelWithoutUserID(t *testing.T) {
 	require.NotEmpty(t, first)
 	for _, req := range sent[1:] {
 		assert.Equal(t, first, req.Header.Get("X-Api-Key"))
+	}
+}
+
+func TestNativeClaudeChannelParameterPreservesCallerPrompt(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	h := newRelayHarness(t)
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}`)
+	}
+	channel := h.newChannel(constant.ChannelTypeAnthropic, "fixture-channel-key")
+	headers := http.Header{"Content-Type": {"application/json"}, "X-Api-Key": {relayTestToken}, "Anthropic-Version": {"2023-06-01"}}
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":32,"messages":[{"role":"user","content":"original"}]}`, relayTestModel)
+	for _, field := range []string{"system", "messages.0.content", "max_tokens"} {
+		t.Run(field, func(t *testing.T) {
+			value := `"different"`
+			if field == "max_tokens" {
+				value = "48"
+			}
+			channel.ParamOverride = common.GetPointer(fmt.Sprintf(`{"operations":[{"mode":"set","path":%q,"value":%s}]}`, field, value))
+			h.install(t, channel)
+			h.upstream.reset()
+			result := h.sendWithHeaders(t, "/v1/messages", body, headers)
+			if field == "max_tokens" {
+				require.Equal(t, http.StatusOK, result.status, result.body)
+				require.Len(t, h.upstream.captured(), 1, result.body)
+				assert.Equal(t, int64(48), gjson.Get(h.upstream.captured()[0].Body, field).Int())
+			} else {
+				assert.Equal(t, http.StatusInternalServerError, result.status, result.body)
+				assert.Empty(t, h.upstream.captured())
+				assert.Zero(t, result.quota)
+			}
+		})
 	}
 }

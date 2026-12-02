@@ -408,7 +408,11 @@ func TestDistributeModelAvailability(t *testing.T) {
 						w := httptest.NewRecorder()
 						router.ServeHTTP(w, req)
 						require.Equal(t, tc.status, w.Code, w.Body.String())
-						if tc.status == http.StatusNotFound {
+						if tc.status == http.StatusNotFound && common.IsClaudeMessagePath(path) {
+							id := w.Header().Get("Request-Id")
+							require.True(t, common.ValidClaudeRequestID(id))
+							assert.JSONEq(t, fmt.Sprintf(`{"type":"error","request_id":%q,"error":{"type":"not_found_error","message":%q}}`, id, "model: "+tc.model), w.Body.String())
+						} else if tc.status == http.StatusNotFound {
 							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
 							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
 						}
