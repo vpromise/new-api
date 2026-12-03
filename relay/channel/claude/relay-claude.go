@@ -347,8 +347,9 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 // Claude usage is cumulative. Decode sparse deltas into the previous report so
 // omitted input/cache fields survive and an explicit zero replaces the old value.
 type nativeStreamUsage struct {
-	reported  dto.ClaudeUsage
-	confirmed *dto.Usage
+	reported             dto.ClaudeUsage
+	confirmed            *dto.Usage
+	needsBillingSnapshot bool
 }
 
 func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
@@ -357,6 +358,7 @@ func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
 		*u = nativeStreamUsage{}
 		if event.Message != nil && event.Message.Usage != nil {
 			u.reported = *event.Message.Usage
+			u.needsBillingSnapshot = u.reported.BillingUsage != nil
 		}
 	case "message_delta":
 		if event.Usage == nil {
@@ -364,10 +366,10 @@ func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
 		}
 		u.confirmed = nil
 		raw := ojson.Get(data, "usage")
-		// A serialized billing snapshot is independent of its predecessor.
-		if raw.Get("billing_usage").Exists() {
-			u.reported.BillingUsage = nil
-		}
+		// A provider billing snapshot belongs to its own event. Once the
+		// stream uses these snapshots, require one on the stopping delta.
+		u.needsBillingSnapshot = u.needsBillingSnapshot || event.Usage.BillingUsage != nil
+		u.reported.BillingUsage = nil
 		if json.Unmarshal([]byte(raw.Raw), &u.reported) != nil || event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
 			return
 		}
@@ -376,6 +378,9 @@ func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
 		}
 		billing := u.reported.BillingUsage
 		if billing == nil {
+			if u.needsBillingSnapshot {
+				return
+			}
 			billing = dto.NewClaudeMessagesBillingUsage(&u.reported)
 		}
 		if billing != nil && !billing.Estimated {

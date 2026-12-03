@@ -726,6 +726,9 @@ func TestClaudeInterruptedStreamSettlement(t *testing.T) {
 	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
 	const failure = "data: " + `{"type":"error","error":{"type":"overloaded_error","message":"fixture"}}` + "\n\n"
 	const ping = "data: " + `{"type":"ping"}` + "\n\n"
+	const initialSnapshot = `"output_tokens":1,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":77,"output_tokens":1}}`
+	const finalSnapshot = `"output_tokens":5,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":77,"output_tokens":5}}`
+	startWithSnapshot := strings.Replace(start, `"output_tokens":1`, initialSnapshot, 1)
 	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
 	for _, tc := range []struct {
 		name, wire     string
@@ -745,6 +748,8 @@ func TestClaudeInterruptedStreamSettlement(t *testing.T) {
 		{"no_final_usage", start + strings.Replace(delta, `"output_tokens":5`, "", 1), 200, -1, false},
 		{"no_stop_reason", start + strings.Replace(delta, `"end_turn"`, "null", 1), 200, -1, false},
 		{"estimated_final", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":5,"billing_usage":{"estimated":true}`, 1), 200, -1, false},
+		{"stale_billing_snapshot", startWithSnapshot + delta, 200, -1, false},
+		{"refreshed_billing_snapshot", startWithSnapshot + strings.Replace(delta, `"output_tokens":5`, finalSnapshot, 1), 200, 5, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRelayHarness(t)
