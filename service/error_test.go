@@ -187,3 +187,13 @@ func TestClaudeChannelErrorRedactsInternalDiagnostics(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeUpstreamErrorWithHeaderOnlyRequestID(t *testing.T) {
+	for _, idField := range []string{"", `"request_id":null,`} {
+		body := []byte(`{` + idField + `"type":"error","error":{"type":"invalid_request_error","message":"fixture","error_type":"detail"},"metadata":{"field":"cache_control"}}`)
+		headers := http.Header{"Request-Id": {"req_transport"}}
+		rejection := ParseClaudeUpstreamError(body, 400, headers)
+		require.Equal(t, "req_transport", ClaudeUpstreamRequestID(rejection))
+		require.JSONEq(t, `{"request_id":"req_transport","type":"error","error":{"type":"invalid_request_error","message":"fixture","error_type":"detail"},"metadata":{"field":"cache_control"}}`, string(ClaudeUpstreamErrorBody(rejection, nil, "")))
+	}
+}

@@ -137,6 +137,12 @@ func ParseClaudeUpstreamError(body []byte, status int, headers ...http.Header) *
 	bodyID := ojson.GetBytes(body, "request_id")
 	if bodyID.Type == ojson.String && common.ValidClaudeRequestID(bodyID.Str) && (headerID == "" || headerID == bodyID.Str) {
 		upstream.requestID = bodyID.Str
+	} else if bodyID.Type == ojson.Null && common.ValidClaudeRequestID(headerID) {
+		// Some providers identify a rejection only in its HTTP header.
+		if withID, err := ojson.SetBytes(body, "request_id", headerID); err == nil {
+			upstream.requestID = headerID
+			upstream.body = withID
+		}
 	}
 	apiErr.Err = upstream
 	return apiErr
