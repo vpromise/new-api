@@ -407,11 +407,19 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 	abortWithWebMessage(c, http.StatusInternalServerError, "AUTH_INTERNAL_ERROR", common.NewMessage("Database error, please contact the administrator"))
 }
 
+// HasPermission applies both the live account permissions and any scoped PAT grant.
+func HasPermission(c *gin.Context, permission authz.Permission) bool {
+	if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") {
+		if !service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(permission)) {
+			return false
+		}
+	}
+	return authz.Can(c.GetInt("id"), c.GetInt("role"), permission)
+}
+
 func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
-		role := c.GetInt("role")
-		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
+		if HasPermission(c, permission) {
 			c.Next()
 			return
 		}

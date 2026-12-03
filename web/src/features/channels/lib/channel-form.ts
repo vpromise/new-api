@@ -698,7 +698,21 @@ export function transformChannelToFormDefaults(
 /**
  * Build the setting JSON string from form extra settings
  */
+function isProtectedConfigJSON(value: string | undefined): value is string {
+  if (!value?.includes('__stored_channel_config__')) return false
+  try {
+    const parsed = JSON.parse(value) as unknown
+    return (
+      isJsonObjectValue(parsed) &&
+      typeof parsed.__stored_channel_config__ === 'string'
+    )
+  } catch {
+    return false
+  }
+}
+
 export function buildSettingJSON(formData: ChannelFormValues): string {
+  if (isProtectedConfigJSON(formData.setting)) return formData.setting
   const settingObj: Record<string, unknown> = {
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -748,6 +762,7 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
  * Build the settings JSON string (for type-specific config like vertex_key_type)
  */
 function buildSettingsJSON(formData: ChannelFormValues): string {
+  if (isProtectedConfigJSON(formData.settings)) return formData.settings
   let settingsObj: Record<string, unknown> = {}
 
   // Try to parse existing settings first

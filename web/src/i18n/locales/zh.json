@@ -5499,6 +5499,7 @@
     "Repeat the administrator password": "重复输入管理员密码",
     "Replace": "替换",
     "Replace {{find}} with {{replaceWith}}": "将 {{find}} 替换为 {{replaceWith}}",
+    "Replace saved plugin configuration": "替换已保存的插件配置",
     "Replace all existing keys": "替换所有现有密钥",
     "Replace channel models": "覆盖渠道模型",
     "Replace forwarding routes?": "替换转发路由？",

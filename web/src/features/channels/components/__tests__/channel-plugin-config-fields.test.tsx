@@ -205,3 +205,18 @@ test('a choice left empty shows the default that applies to it', async () => {
   await user.click(await screen.findByRole('option', { name: 'US East' }))
   expect(savedConfig()).toEqual({ region: 'us-east' })
 })
+
+test('preserves protected plugin settings until replacement is explicitly selected', async () => {
+  const user = userEvent.setup()
+  const stored = { __stored_channel_config__: 'opaque fixture' }
+  render(<Harness config={stored} />)
+  expect(savedConfig()).toEqual(stored)
+  expect(screen.queryByRole('textbox', { name: 'Upload address' })).toBeNull()
+  await user.click(
+    screen.getByRole('button', { name: 'Replace saved plugin configuration' })
+  )
+  expect(savedConfig()).toEqual({})
+  expect(
+    screen.getByRole('textbox', { name: 'Upload address' })
+  ).toBeInTheDocument()
+})

@@ -5499,6 +5499,7 @@
     "Repeat the administrator password": "Повторите пароль администратора",
     "Replace": "Заменить",
     "Replace {{find}} with {{replaceWith}}": "Заменить {{find}} на {{replaceWith}}",
+    "Replace saved plugin configuration": "Заменить сохранённую конфигурацию плагина",
     "Replace all existing keys": "Заменить все существующие ключи",
     "Replace channel models": "Замена моделей каналов",
     "Replace forwarding routes?": "Заменить маршруты пересылки?",

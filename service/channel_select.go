@@ -295,6 +295,21 @@ type ChannelSelectError struct {
 	NoAvailableChannel bool
 }
 
+// eligibleChannelGroup returns the effective billing group for an existing
+// channel when it still serves the model within the token's routing scope.
+func eligibleChannelGroup(c *gin.Context, group, modelName string, channelID int) string {
+	if group == "auto" {
+		for _, candidate := range GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup)) {
+			if model.IsChannelEnabledForGroupModel(candidate, modelName, channelID) {
+				return candidate
+			}
+		}
+	} else if model.IsChannelEnabledForGroupModel(group, modelName, channelID) {
+		return group
+	}
+	return ""
+}
+
 // SelectChannelForRequest resolves the channel for one attempt with the rules
 // shared by the HTTP distributor and the Responses WebSocket relay: a pinned
 // channel wins, then session affinity (first attempt only), then a random
@@ -324,6 +339,16 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		if _, submittingFromOrigin := common.GetContextKey(c, constant.ContextKeyOriginTasks); submittingFromOrigin {
+			group := eligibleChannelGroup(c, retry.TokenGroup, modelName, channel.Id)
+			if group == "" {
+				return nil, "", &ChannelSelectError{StatusCode: http.StatusForbidden, MessageID: i18n.MsgDistributorGroupAccessDenied}
+			}
+			if retry.TokenGroup == "auto" {
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+			}
+			return channel, group, nil
+		}
 		return channel, "", nil
 	}
 
@@ -339,23 +364,14 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
 			}
 			if affinitySatisfied {
-				if usingGroup == "auto" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
-							selectGroup = g
-							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
-							channel = preferred
-							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, preferred.Id)
-							break
-						}
-					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
+				if group := eligibleChannelGroup(c, usingGroup, modelName, preferred.Id); group != "" {
+					selectGroup = group
 					channel = preferred
-					selectGroup = usingGroup
 					affinityUsable = true
-					MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
+					if usingGroup == "auto" {
+						common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+					}
+					MarkChannelAffinityUsed(c, group, preferred.Id)
 				}
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {

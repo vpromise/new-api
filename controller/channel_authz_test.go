@@ -202,3 +202,45 @@ func TestChannelFieldsAreClassified(t *testing.T) {
 			"channel field %q is not classified; add it to channelSensitiveFields, channelNonSensitiveFields, channelOperationalFields, or channelReadOnlyFields in channel_authz.go", name)
 	}
 }
+
+func TestEditTagChannelSensitivePermission(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	for _, tc := range []struct {
+		name       string
+		role       int
+		usePAT     bool
+		legacy     bool
+		scopes     []string
+		authorized bool
+	}{
+		{name: "session", role: common.RoleRootUser, authorized: true},
+		{name: "legacy", role: common.RoleRootUser, usePAT: true, legacy: true, authorized: true},
+		{name: "routing_grant", role: common.RoleRootUser, usePAT: true, scopes: []string{"channel:write"}},
+		{name: "sensitive_grant", role: common.RoleRootUser, usePAT: true, scopes: []string{"channel:write", "channel:sensitive_write"}, authorized: true},
+		{name: "owner_lacks_permission", role: common.RoleAdminUser, usePAT: true, scopes: []string{"channel:write", "channel:sensitive_write"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := model.Channel{Name: tc.name, Tag: &tc.name, Key: "test", Type: 1}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set("id", 2)
+			ctx.Set("role", tc.role)
+			ctx.Set("use_access_token", tc.usePAT)
+			ctx.Set("access_token_legacy", tc.legacy)
+			ctx.Set("access_token_scopes", tc.scopes)
+			ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/tag", strings.NewReader(`{"tag":"`+tc.name+`","param_override":"{}"}`))
+			EditTagChannels(ctx)
+			var result struct{ Success bool }
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+			assert.Equal(t, tc.authorized, result.Success)
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			if tc.authorized {
+				assert.Equal(t, common.GetPointer("{}"), stored.ParamOverride)
+			} else {
+				assert.Nil(t, stored.ParamOverride)
+			}
+		})
+	}
+}

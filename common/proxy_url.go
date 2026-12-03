@@ -75,3 +75,12 @@ func parseProxyURL(rawProxyURL string, allowLegacySuffix bool) (*url.URL, bool, 
 
 	return parsedURL, legacySuffixStripped, nil
 }
+
+// URLContainsPrivateComponents also treats malformed URLs as private.
+func URLContainsPrivateComponents(value string) bool {
+	if value == "" {
+		return false
+	}
+	u, err := url.Parse(value)
+	return err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != ""
+}

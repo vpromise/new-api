@@ -355,38 +355,72 @@ func TestPrepareTaskPluginEndpointRejectsUnknownOriginTask(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), "origin_task_not_found")
 }
 
-func TestDistributeHonorsOriginTaskChannelPin(t *testing.T) {
+func TestDistributeOriginTaskUsesCurrentAuthorization(t *testing.T) {
 	require.NoError(t, appI18n.Init())
-	setupOriginTaskDB(t)
+	setupChannelRoutingTestDB(t, "sqlite")
+	common.MemoryCacheEnabled = false
 	channel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
+	insertOriginOwnedTask(t, "owned-task", 7, channel.Id, "origin-plugin")
+	const modelName = "resolved-model"
+	require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Group: "default", Model: modelName, Enabled: true}).Error)
 
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/vendor/jobs", strings.NewReader(`{}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-	c.Set("resolved_task_model", "resolved-model")
-	service.GetChannelConstraints(c).AddPin(dto.ChannelPin{
-		ChannelId: channel.Id,
-		Source:    dto.PinSourceOriginTask,
-		Rank:      dto.PinRankOriginTask,
-		RetryMode: dto.PinRetrySameChannel,
-	})
+	for _, tc := range []struct {
+		name, group, allowedModel string
+		autoGroups                []string
+		mergeTokenPin, allowed    bool
+	}{
+		{name: "allowed fixed group and model", group: "default", allowedModel: modelName, allowed: true},
+		{name: "token allows another model", group: "default", allowedModel: "other"},
+		{name: "only another group has the channel", group: "vip", allowedModel: modelName},
+		{name: "auto includes eligible group", group: "auto", autoGroups: []string{"default"}, allowedModel: modelName, allowed: true},
+		{name: "auto excludes eligible group", group: "auto", autoGroups: []string{"vip"}, allowedModel: modelName},
+		{name: "merged pin retains group policy", group: "vip", mergeTokenPin: true, allowedModel: modelName},
+		{name: "merged pin retains model policy", group: "default", mergeTokenPin: true, allowedModel: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/vendor/jobs", strings.NewReader(`{}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("resolved_task_model", modelName)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, tc.group)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{tc.allowedModel: true})
+			if tc.autoGroups != nil {
+				common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, tc.autoGroups)
+			}
+			constraints := service.GetChannelConstraints(c)
+			common.SetContextKey(c, constant.ContextKeyUserId, 7)
+			require.Nil(t, applyOriginTaskIntent(c, map[string]any{"originTaskIds": []string{"owned-task"}}, jsplugin.Meta{Key: "origin-plugin"}))
+			if tc.mergeTokenPin {
+				constraints.AddPin(dto.ChannelPin{ChannelId: channel.Id, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+			}
 
-	nextCalled := false
-	handler := Distribute()
-	handler(c)
-	if !c.IsAborted() {
-		nextCalled = true
+			Distribute()(c)
+			if !tc.allowed {
+				require.True(t, c.IsAborted())
+				assert.Equal(t, http.StatusForbidden, recorder.Code)
+				return
+			}
+			require.False(t, c.IsAborted(), recorder.Body.String())
+			assert.Equal(t, channel.Id, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+			if tc.group == "auto" {
+				assert.Equal(t, "default", common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+			}
+		})
 	}
-	assert.True(t, nextCalled)
-	assert.Equal(t, channel.Id, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
 }
 
 func TestDistributeTokenPinBeatsOriginPin(t *testing.T) {
 	require.NoError(t, appI18n.Init())
-	setupOriginTaskDB(t)
+	setupChannelRoutingTestDB(t, "sqlite")
+	common.MemoryCacheEnabled = false
 	tokenChannel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
 	originChannel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
+	insertOriginOwnedTask(t, "owned-task", 7, originChannel.Id, "origin-plugin")
+
+	require.NoError(t, model.DB.Create(&model.Ability{ChannelId: tokenChannel.Id, Group: "default", Model: "resolved-model", Enabled: true}).Error)
 
 	var warnBuf bytes.Buffer
 	previousWriter := gin.DefaultErrorWriter
@@ -398,6 +432,7 @@ func TestDistributeTokenPinBeatsOriginPin(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/vendor/jobs", strings.NewReader(`{}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("resolved_task_model", "resolved-model")
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
 	constraints := service.GetChannelConstraints(c)
 	constraints.AddPin(dto.ChannelPin{
 		ChannelId: tokenChannel.Id,
@@ -405,12 +440,8 @@ func TestDistributeTokenPinBeatsOriginPin(t *testing.T) {
 		Rank:      dto.PinRankToken,
 		RetryMode: dto.PinRetrySingleAttempt,
 	})
-	constraints.AddPin(dto.ChannelPin{
-		ChannelId: originChannel.Id,
-		Source:    dto.PinSourceOriginTask,
-		Rank:      dto.PinRankOriginTask,
-		RetryMode: dto.PinRetrySameChannel,
-	})
+	common.SetContextKey(c, constant.ContextKeyUserId, 7)
+	require.Nil(t, applyOriginTaskIntent(c, map[string]any{"originTaskIds": []string{"owned-task"}}, jsplugin.Meta{Key: "origin-plugin"}))
 	nextCalled := false
 	Distribute()(c)
 	if !c.IsAborted() {

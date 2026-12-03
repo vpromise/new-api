@@ -5499,6 +5499,7 @@
     "Repeat the administrator password": "管理者パスワードの再入力",
     "Replace": "置換",
     "Replace {{find}} with {{replaceWith}}": "{{find}} を {{replaceWith}} に置換",
+    "Replace saved plugin configuration": "保存済みのプラグイン設定を置き換える",
     "Replace all existing keys": "既存のすべてのキーを置き換える",
     "Replace channel models": "チャネルモデルを置き換える",
     "Replace forwarding routes?": "転送ルートを置き換えますか？",

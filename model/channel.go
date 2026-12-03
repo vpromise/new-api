@@ -448,36 +448,45 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 }
 
 func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	var channels []*Channel
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
 	order := resolveChannelSortOptions(idSort, sortOptions)
+	return searchPublicChannelFields(order.Apply(DB.Model(&Channel{})).Omit("key"), keyword, group, model)
+}
 
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 执行查询
-	err := order.Apply(baseQuery).Find(&channels).Error
-	if err != nil {
+// Match private endpoints only by their public identity. Let the database apply
+// its usual LIKE collation to both names and URLs, including legacy rows.
+func searchPublicChannelFields(query *gorm.DB, keyword, group, model string) ([]*Channel, error) {
+	var channels []*Channel
+	like := "%" + keyword + "%"
+	identity := "id = ? OR name LIKE ?"
+	id := common.String2Int(keyword)
+	filter := ApplyChannelGroupFilter(query.Where("models LIKE ?", "%"+model+"%"), group)
+	if err := filter.Where("("+identity+" OR base_url LIKE ?)", id, like, like).Find(&channels).Error; err != nil {
 		return nil, err
 	}
-	return channels, nil
+	if keyword == "" {
+		return channels, nil
+	}
+	var identityMatches map[int]bool
+	visible := channels[:0]
+	for _, channel := range channels {
+		if channel.BaseURL != nil && common.URLContainsPrivateComponents(*channel.BaseURL) {
+			if identityMatches == nil {
+				var ids []int
+				if err := DB.Model(&Channel{}).Where(identity, id, like).Pluck("id", &ids).Error; err != nil {
+					return nil, err
+				}
+				identityMatches = make(map[int]bool, len(ids))
+				for _, match := range ids {
+					identityMatches[match] = true
+				}
+			}
+			if !identityMatches[channel.Id] {
+				continue
+			}
+		}
+		visible = append(visible, channel)
+	}
+	return visible, nil
 }
 
 // GetChannelById loads a channel directly from the database, bypassing the
@@ -617,51 +626,73 @@ func (channel *Channel) Insert() error {
 	return err
 }
 
-// Update writes an edited channel, all but its key: a key changes only through
-// UpdateChannelLocked, so an edit never writes back a key a refresh replaced
-// after the edit read it.
+// Update preserves the stored primary key for model callers.
 func (channel *Channel) Update() error {
-	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
-	if channel.ChannelInfo.IsMultiKey {
-		var keyStr string
-		if existing, err := GetChannelById(channel.Id, true); err == nil {
-			keyStr = existing.Key
+	return channel.UpdateFromSnapshot(nil, nil)
+}
+
+// UpdateFromSnapshot commits an edit and its routing abilities together. The
+// credential-bearing columns used to resolve retained values must still match
+// the snapshot checked by the handler. A key replacement shares the row lock
+// and transaction, so a conflicting edit cannot partially rotate a key.
+func (channel *Channel) UpdateFromSnapshot(snapshot *Channel, changeKey func(string) (string, error)) error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channel.Id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	var keyChanged bool
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current Channel
+		if err := lockForUpdate(tx).First(&current, channel.Id).Error; err != nil {
+			return err
 		}
-		// Parse the key list (supports newline separation or JSON array)
-		keys := []string{}
-		if keyStr != "" {
-			trimmed := strings.TrimSpace(keyStr)
-			if strings.HasPrefix(trimmed, "[") {
-				var arr []json.RawMessage
-				if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
-					keys = make([]string, len(arr))
-					for i, v := range arr {
-						keys[i] = string(v)
-					}
+		if snapshot != nil && (current.Type != snapshot.Type || current.Other != snapshot.Other ||
+			!reflect.DeepEqual(current.OpenAIOrganization, snapshot.OpenAIOrganization) ||
+			!reflect.DeepEqual(current.BaseURL, snapshot.BaseURL) || !reflect.DeepEqual(current.Setting, snapshot.Setting) ||
+			!reflect.DeepEqual(current.HeaderOverride, snapshot.HeaderOverride) || !reflect.DeepEqual(current.ParamOverride, snapshot.ParamOverride) ||
+			current.OtherSettings != snapshot.OtherSettings) {
+			return errors.New("channel configuration has changed; reload the channel before saving")
+		}
+		if changeKey != nil {
+			next, err := changeKey(current.Key)
+			if err != nil {
+				return err
+			}
+			if next != current.Key {
+				if err := tx.Model(&current).UpdateColumn("key", next).Error; err != nil {
+					return err
 				}
-			}
-			if len(keys) == 0 { // fallback to newline split
-				keys = strings.Split(strings.Trim(keyStr, "\n"), "\n")
+				current.Key = next
+				keyChanged = true
 			}
 		}
-		channel.ChannelInfo.MultiKeySize = len(keys)
-		// Clean up status data that exceeds the new key count to prevent index out of range
-		if channel.ChannelInfo.MultiKeyStatusList != nil {
+		if channel.ChannelInfo.IsMultiKey {
+			keys := current.GetKeys()
+			if len(keys) == 0 && current.Key != "" {
+				keys = strings.Split(strings.Trim(current.Key, "\n"), "\n")
+			}
+			channel.ChannelInfo.MultiKeySize = len(keys)
 			for idx := range channel.ChannelInfo.MultiKeyStatusList {
-				if idx >= channel.ChannelInfo.MultiKeySize {
+				if idx >= len(keys) {
 					delete(channel.ChannelInfo.MultiKeyStatusList, idx)
 				}
 			}
 		}
+		if err := tx.Model(channel).Omit("key").Updates(channel).Error; err != nil {
+			return err
+		}
+		if err := tx.First(channel, channel.Id).Error; err != nil {
+			return err
+		}
+		return channel.UpdateAbilities(tx)
+	})
+	if err == nil {
+		if keyChanged {
+			CacheUpdateChannelKey(channel.Id, channel.Key)
+		}
+		BumpSyncTopic(SyncTopicChannels)
 	}
-	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	err = channel.UpdateAbilities(nil)
 	return err
 }
 
@@ -1115,46 +1146,23 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 }
 
 func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
-	var tags []*string
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
 	order := "priority desc"
 	if idSort {
 		order = "id desc"
 	}
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	subQuery := baseQuery.
-		Select("tag").
-		Where("tag != ''").
-		Order(order)
-
-	err := DB.Table("(?) as sub", subQuery).
-		Select("DISTINCT tag").
-		Find(&tags).Error
-
+	query := DB.Model(&Channel{}).Select("id", "tag", "base_url").Where("tag != ''").Order(order)
+	channels, err := searchPublicChannelFields(query, keyword, group, model)
 	if err != nil {
 		return nil, err
 	}
-
+	var tags []*string
+	seen := make(map[string]bool)
+	for _, channel := range channels {
+		if !seen[*channel.Tag] {
+			tags = append(tags, channel.Tag)
+			seen[*channel.Tag] = true
+		}
+	}
 	return tags, nil
 }
 

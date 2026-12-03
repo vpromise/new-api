@@ -5499,6 +5499,7 @@
     "Repeat the administrator password": "Nhập lại mật khẩu quản trị viên",
     "Replace": "Thay thế",
     "Replace {{find}} with {{replaceWith}}": "Thay {{find}} bằng {{replaceWith}}",
+    "Replace saved plugin configuration": "Thay thế cấu hình plugin đã lưu",
     "Replace all existing keys": "Thay thế tất cả các khóa hiện có",
     "Replace channel models": "Thay thế mô hình kênh",
     "Replace forwarding routes?": "Thay thế các route chuyển tiếp?",

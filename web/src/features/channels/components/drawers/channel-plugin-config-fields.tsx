@@ -18,7 +18,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMemo } from 'react'
 import { useFormContext, useWatch } from 'react-hook-form'
+import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import { RequestPluginConfigForm } from '@/features/task-plugins/components/request-plugin-config-form'
 import {
   fromRequestPluginConfigDraft,
@@ -45,6 +47,7 @@ type ChannelPluginConfigFieldsProps = {
 export function ChannelPluginConfigFields(
   props: ChannelPluginConfigFieldsProps
 ) {
+  const { t } = useTranslation()
   const form = useFormContext<ChannelFormValues>()
   const [config, typed] = useWatch({
     control: form.control,
@@ -66,6 +69,24 @@ export function ChannelPluginConfigFields(
     () => fromRequestPluginConfigDraft(props.schema, draft).errors,
     [props.schema, draft]
   )
+
+  // Plugin schemas may name credentials arbitrarily. Leave the protected
+  // object intact until the editor explicitly starts a complete replacement.
+  if (typeof config?.__stored_channel_config__ === 'string') {
+    return (
+      <Button
+        type='button'
+        variant='outline'
+        disabled={props.disabled}
+        onClick={() => {
+          form.setValue('plugin_config', {}, { shouldDirty: true })
+          form.setValue('plugin_config_draft', null, { shouldDirty: true })
+        }}
+      >
+        {t('Replace saved plugin configuration')}
+      </Button>
+    )
+  }
 
   return (
     <RequestPluginConfigForm

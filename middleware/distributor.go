@@ -60,9 +60,9 @@ func Distribute() func(c *gin.Context) {
 			return
 		}
 		_, pinned, _ := constraints.ResolvedPin()
-		if !pinned {
-			// Select a channel for the user
-			// check token model mapping
+		// An owned original task fixes routing, but grants no authority for a new submission.
+		_, submittingFromOrigin := common.GetContextKey(c, constant.ContextKeyOriginTasks)
+		if !pinned || submittingFromOrigin {
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
 			if modelLimitEnable {
 				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
