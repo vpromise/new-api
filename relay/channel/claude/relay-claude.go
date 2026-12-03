@@ -2,13 +2,17 @@ package claude
 
 import (
 	"cmp"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -89,6 +93,10 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 }
 
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+	return handleStreamResponseData(c, info, claudeInfo, data, nil)
+}
+
+func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string, reported *nativeStreamUsage) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
@@ -97,6 +105,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
+	}
+	if reported != nil {
+		reported.observe(&claudeResponse, data)
 	}
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
@@ -333,6 +344,49 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 }
 
+// Claude usage is cumulative. Decode sparse deltas into the previous report so
+// omitted input/cache fields survive and an explicit zero replaces the old value.
+type nativeStreamUsage struct {
+	reported  dto.ClaudeUsage
+	confirmed *dto.Usage
+}
+
+func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
+	switch event.Type {
+	case "message_start":
+		*u = nativeStreamUsage{}
+		if event.Message != nil && event.Message.Usage != nil {
+			u.reported = *event.Message.Usage
+		}
+	case "message_delta":
+		if event.Usage == nil {
+			return
+		}
+		u.confirmed = nil
+		raw := ojson.Get(data, "usage")
+		// A serialized billing snapshot is independent of its predecessor.
+		if raw.Get("billing_usage").Exists() {
+			u.reported.BillingUsage = nil
+		}
+		if json.Unmarshal([]byte(raw.Raw), &u.reported) != nil || event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
+			return
+		}
+		if raw.Get("output_tokens").Type != ojson.Number || u.reported.OutputTokens < 0 {
+			return
+		}
+		billing := u.reported.BillingUsage
+		if billing == nil {
+			billing = dto.NewClaudeMessagesBillingUsage(&u.reported)
+		}
+		if billing != nil && !billing.Estimated {
+			usage, ok := billing.CanonicalUsage()
+			if ok && min(usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens, usage.InputTokens, usage.PromptTokensDetails.CachedTokens, usage.PromptTokensDetails.CachedCreationTokens, usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens) >= 0 {
+				u.confirmed = usage
+			}
+		}
+	}
+}
+
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
@@ -341,14 +395,36 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		ResponseText: strings.Builder{},
 		Usage:        &dto.Usage{},
 	}
+	native := info.ChannelType == constant.ChannelTypeAnthropic && info.RelayFormat == types.RelayFormatClaude
+	var reported *nativeStreamUsage
+	if native {
+		reported = &nativeStreamUsage{}
+	}
 	var err *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		err = HandleStreamResponseData(c, info, claudeInfo, data)
+		err = handleStreamResponseData(c, info, claudeInfo, data, reported)
 		if err != nil {
 			sr.Stop(err)
+			return
+		}
+		if native && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+			sr.Done()
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if native && info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) {
+		if err == nil {
+			status := http.StatusBadGateway
+			if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+				status = 499
+			}
+			err = types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayClaudeStreamInterrupted)), types.ErrorCodeBadResponseBody, status)
+		}
+		// Even an empty 200 stream may have started generation upstream.
+		types.ErrOptionWithSkipRetry()(err)
+		info.StreamStatus.MarkFailed(string(err.GetErrorCode()), "", err.StatusCode)
+		return reported.confirmed, err
+	}
 	if err != nil {
 		return nil, err
 	}

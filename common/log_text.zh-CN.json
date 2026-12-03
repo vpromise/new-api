@@ -534,6 +534,7 @@
   "failed to marshal setting: %s": "序列化用户设置失败: %s",
   "failed to marshal setting: channel_id=%d, error=%v": "序列化渠道设置失败: channel_id=%d, error=%v",
   "failed to migrate options primary key: %s": "为 options 表补主键失败: %s",
+  "failed to migrate Claude prompt affinity: %s": "迁移 Claude 渠道亲和规则失败：%s",
   "failed to migrate retired frontend options: %s": "迁移旧前端的配置项失败: %s",
   "failed to migrate sensitive words: %s": "迁移敏感词设置失败: %s",
   "failed to open log file": "打开日志文件失败",

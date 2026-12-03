@@ -92,9 +92,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	var requestBody io.Reader
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		storage, closerStorage, apiErr := claudeStoredRequest(c, info)
+		if apiErr != nil {
+			return apiErr
+		}
+		if closerStorage != nil {
+			defer closerStorage.Close()
 		}
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
@@ -176,6 +179,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
 	if newAPIError != nil {
+		if partial, ok := usage.(*dto.Usage); ok && partial != nil && info.ChannelType == constant.ChannelTypeAnthropic && info.IsStream {
+			service.PostTextConsumeQuota(c, info, partial, nil)
+		}
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
@@ -183,6 +189,31 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
+}
+
+// Both native endpoints must send the same resolved model. Keep the caller's
+// body replayable across channel attempts, and leave all other fields on wire.
+func claudeStoredRequest(c *gin.Context, info *relaycommon.RelayInfo) (common.BodyStorage, io.Closer, *types.NewAPIError) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if !info.IsModelMapped || info.ChannelType != constant.ChannelTypeAnthropic {
+		return storage, nil, nil
+	}
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed)
+	}
+	mapped, err := ojson.SetBytes(raw, "model", info.UpstreamModelName)
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeChannelModelMappedError)
+	}
+	owned, err := common.CreateBodyStorage(mapped)
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed)
+	}
+	return owned, owned, nil
 }
 
 // CountClaudeTokens uses the native counting endpoint without generation or quota settlement.
@@ -203,24 +234,12 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	if _, apiErr := requestplugin.Request(c, info, ""); apiErr != nil {
 		return 0, apiErr
 	}
-	storage, err := common.GetBodyStorage(c)
-	if err != nil {
-		return 0, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest)
+	storage, closerStorage, storageErr := claudeStoredRequest(c, info)
+	if storageErr != nil {
+		return 0, storageErr
 	}
-	if info.IsModelMapped {
-		raw, err := storage.Bytes()
-		if err != nil {
-			return 0, types.NewError(err, types.ErrorCodeReadRequestBodyFailed)
-		}
-		mapped, err := ojson.SetBytes(raw, "model", info.UpstreamModelName)
-		if err != nil {
-			return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
-		}
-		storage, err = common.CreateBodyStorage(mapped)
-		if err != nil {
-			return 0, types.NewError(err, types.ErrorCodeConvertRequestFailed)
-		}
-		defer storage.Close()
+	if closerStorage != nil {
+		defer closerStorage.Close()
 	}
 	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
 	body, closer, apiErr := requestplugin.StoredJSON(c, info, storage, passThrough)

@@ -151,19 +151,24 @@ var channelAffinitySetting = ChannelAffinitySetting{
 			IncludeRuleName:       true,
 			UserAgentInclude:      nil,
 		},
-		{
-			Name:       "claude prompt",
-			ModelRegex: []string{"^claude-.*$"},
-			PathRegex:  []string{"^/v1/messages(/count_tokens)?$"},
-			KeySources: []ChannelAffinityKeySource{
-				{Type: "gjson_sha256", Path: "messages.0.content"},
-			},
-			SessionMode:       "inherit",
-			IncludeUsingGroup: true,
-			IncludeModelName:  true,
-			IncludeRuleName:   true,
-		},
+		DefaultClaudePromptAffinityRule(),
 	},
+}
+
+// DefaultClaudePromptAffinityRule returns a fresh rule for new and upgraded installations.
+func DefaultClaudePromptAffinityRule() ChannelAffinityRule {
+	return ChannelAffinityRule{
+		Name:       "claude prompt",
+		ModelRegex: []string{"^claude-.*$"},
+		PathRegex:  []string{"^/v1/messages(/count_tokens)?$"},
+		KeySources: []ChannelAffinityKeySource{
+			{Type: "gjson_sha256", Path: "messages.0.content"},
+		},
+		SessionMode:       "inherit",
+		IncludeUsingGroup: true,
+		IncludeModelName:  true,
+		IncludeRuleName:   true,
+	}
 }
 
 func init() {

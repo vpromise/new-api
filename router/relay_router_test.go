@@ -711,3 +711,129 @@ func TestNativeClaudeChannelParameterPreservesCallerPrompt(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeInterruptedStreamSettlement(t *testing.T) {
+	// Exercise real reservation, settlement and refund, including the case
+	// where the handler returns a client error after a confirmed usage report.
+	quotaSettings := operation_setting.GetQuotaSetting()
+	previousTrust := quotaSettings.TrustQuotaUSD
+	quotaSettings.TrustQuotaUSD = 0
+	t.Cleanup(func() { quotaSettings.TrustQuotaUSD = previousTrust })
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const modelName = "claude-opus-4-6"
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","usage":{"input_tokens":77,"output_tokens":1}}}` + "\n\n"
+	const delta = "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}` + "\n\n"
+	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
+	const failure = "data: " + `{"type":"error","error":{"type":"overloaded_error","message":"fixture"}}` + "\n\n"
+	const ping = "data: " + `{"type":"ping"}` + "\n\n"
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	for _, tc := range []struct {
+		name, wire     string
+		status, output int
+		completed      bool
+	}{
+		{"normal", start + delta + stop, 200, 5, true},
+		{"empty", "", 502, -1, false},
+		{"openai_done", "data: [DONE]\n\n", 502, -1, false},
+		{"ping_only", ping, 200, -1, false},
+		{"start_only", start, 200, -1, false},
+		{"start_and_error", start + failure, 200, -1, false},
+		{"start_and_bad_frame", start + "data: invalid\n\n", 200, -1, false},
+		{"confirmed_then_eof", start + delta, 200, 5, false},
+		{"confirmed_then_error", start + delta + failure, 200, 5, false},
+		{"zero_reported_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":0`, 1), 200, 0, false},
+		{"no_final_usage", start + strings.Replace(delta, `"output_tokens":5`, "", 1), 200, -1, false},
+		{"no_stop_reason", start + strings.Replace(delta, `"end_turn"`, "null", 1), 200, -1, false},
+		{"estimated_final", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":5,"billing_usage":{"estimated":true}`, 1), 200, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			oldRetry := common.RetryTimes
+			common.RetryTimes = 2
+			t.Cleanup(func() { common.RetryTimes = oldRetry })
+			for i := range 2 {
+				ch := h.newChannel(constant.ChannelTypeAnthropic, fmt.Sprintf("fixture-%d", i))
+				ch.Models = modelName
+				ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+				if i == 0 {
+					h.install(t, ch)
+				} else {
+					require.NoError(t, ch.Insert())
+					model.InitChannelCache()
+				}
+			}
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(200)
+				_, _ = io.WriteString(w, tc.wire)
+			}
+			var before model.User
+			require.NoError(t, model.DB.First(&before, h.userID).Error)
+			res := h.sendWithHeaders(t, "/v1/messages", `{"model":"claude-opus-4-6","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`, headers)
+			require.Equal(t, tc.status, res.status, res.body)
+			require.Len(t, h.upstream.captured(), 1)
+			var after model.User
+			require.NoError(t, model.DB.First(&after, h.userID).Error)
+			require.Equal(t, res.quota, before.Quota-after.Quota)
+			var settlements int64
+			require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&settlements).Error)
+			if tc.output < 0 {
+				require.Zero(t, settlements)
+			} else {
+				require.EqualValues(t, 1, settlements)
+			}
+			if tc.completed {
+				require.Contains(t, res.body, "event: message_stop")
+				require.NotContains(t, res.body, "event: error")
+			} else if tc.status == 200 {
+				require.Equal(t, 1, strings.Count(res.body, "event: error"))
+				require.NotContains(t, res.body, "event: message_stop")
+			} else {
+				require.Equal(t, "error", gjson.Get(res.body, "type").String())
+				require.Contains(t, res.header.Get("Content-Type"), "application/json")
+			}
+			if tc.output < 0 {
+				require.Zero(t, res.quota)
+				require.Zero(t, res.log.Id)
+			} else {
+				require.Positive(t, res.quota)
+				require.Equal(t, 77, res.log.PromptTokens)
+				require.Equal(t, tc.output, res.log.CompletionTokens)
+				require.Equal(t, res.quota, res.log.Quota)
+			}
+		})
+	}
+}
+
+func TestClaudeModelMappingUsesSameModelForBothEndpoints(t *testing.T) {
+	for _, pass := range []bool{true, false} {
+		t.Run(fmt.Sprint("passthrough=", pass), func(t *testing.T) {
+			h := newRelayHarness(t)
+			ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+			ch.Models = "claude-opus-4-6"
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: pass})
+			ch.ModelMapping = common.GetPointer(`{"claude-opus-4-6":"alias","alias":"claude-sonnet-4-6"}`)
+			h.install(t, ch)
+			h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL, "count_tokens") {
+					_, _ = io.WriteString(w, `{"input_tokens":15}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":15,"output_tokens":1}}`)
+			}
+			const body = `{ "model": "claude-opus-4-6", "system":"claude-opus-4-6", "max_tokens":64, "messages":[{"role":"user","content":"hello"}] }`
+			for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+				response := h.post(t, path, body)
+				require.Equal(t, 200, response.status, response.body)
+				sent := h.upstream.captured()
+				wire := sent[len(sent)-1].Body
+				require.Equal(t, "claude-sonnet-4-6", gjson.Get(wire, "model").String())
+				require.Equal(t, "claude-opus-4-6", gjson.Get(wire, "system").String())
+				if pass {
+					require.Equal(t, strings.Replace(body, "claude-opus-4-6", "claude-sonnet-4-6", 1), wire)
+				}
+			}
+		})
+	}
+}

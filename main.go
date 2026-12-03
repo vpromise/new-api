@@ -361,6 +361,9 @@ func InitResources() error {
 
 	// Initialize options, should after model.InitDB()
 	if common.IsMasterNode {
+		if err := model.MigrateClaudePromptAffinity(); err != nil {
+			common.SysError(common.LogText("failed to migrate Claude prompt affinity: %s", err.Error()))
+		}
 		if err := model.MigrateRetiredFrontendOptions(); err != nil {
 			common.SysError(common.LogText("failed to migrate retired frontend options: %s", err.Error()))
 		}
