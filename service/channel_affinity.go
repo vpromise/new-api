@@ -579,12 +579,15 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		userAgent = c.Request.UserAgent()
 	}
 
+	var returnedToolID string
 	nativeClaude := ClaudeNativeRouteEnabled(c, modelName)
 	if nativeClaude {
 		c.Set(claudeRouteGroup, usingGroup)
-		if channel, ok := knownClaudeSignature(c, modelName, usingGroup); ok {
+		history := claudeAffinityHistory(c)
+		if channel, ok := knownClaudeSignature(c, modelName, usingGroup, history); ok {
 			return channel, true
 		}
+		returnedToolID = claudeReturnedToolID(history)
 	}
 
 	for _, rule := range setting.Rules {
@@ -652,6 +655,22 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false
+		}
+		// An explicit session hit wins. A moving prompt breakpoint can already
+		// belong to another channel, so prefer the observed tool issuer there.
+		promptSource := usedSource.Type == "claude_cache_prefix" || (usedSource.Type == "gjson_sha256" && usedSource.Path == "messages.0.content")
+		if returnedToolID != "" && (!found || promptSource) {
+			toolKey := claudeToolUseKey(c, modelName, usingGroup, returnedToolID)
+			if owner, known, err := cache.Get(toolKey); err == nil && known {
+				meta, _ := getChannelAffinityMeta(c)
+				// Keep the current request's write key, allowing this new prefix
+				// or session to learn the channel that ultimately succeeds.
+				meta.KeySourceType = "tool_result_id_sha256"
+				meta.KeySourceKey, meta.KeySourcePath, meta.KeyHint = "", "", ""
+				meta.KeyFingerprint = affinityFingerprint(toolKey)
+				setChannelAffinityContext(c, meta)
+				return owner, true
+			}
 		}
 		if found {
 			return channelID, true

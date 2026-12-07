@@ -111,6 +111,18 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if reported != nil {
 		reported.observe(&claudeResponse, data)
 		if reported.signatures != nil {
+			switch claudeResponse.Type {
+			case "content_block_start":
+				reported.toolID = ""
+				if block := claudeResponse.ContentBlock; block != nil && block.Type == "tool_use" && claudeResponse.Index != nil {
+					reported.toolID, reported.toolIndex = block.Id, *claudeResponse.Index
+				}
+			case "content_block_stop":
+				if reported.toolID != "" && claudeResponse.Index != nil && *claudeResponse.Index == reported.toolIndex {
+					service.RememberClaudeToolUse(c, info.OriginModelName, info.GetChannelID(), reported.toolID)
+					reported.toolID = ""
+				}
+			}
 			if digest, complete := reported.signatures.observe(&claudeResponse); complete {
 				service.RememberClaudeSignature(c, info.OriginModelName, info.GetChannelID(), digest)
 			}
@@ -393,6 +405,8 @@ func (s *thinkingSignatureStream) observe(event *dto.ClaudeResponse) (digest [sh
 // Claude usage is cumulative. Decode sparse deltas into the previous report so
 // omitted input/cache fields survive and an explicit zero replaces the old value.
 type nativeStreamUsage struct {
+	toolID               string
+	toolIndex            int
 	signatures           *thinkingSignatureStream
 	reported             dto.ClaudeUsage
 	confirmed            *dto.Usage
@@ -545,6 +559,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	case types.RelayFormatClaude:
 		if info.GetChannelType() == constant.ChannelTypeAnthropic && service.ClaudeNativeRouteEnabled(c, info.OriginModelName) {
 			for _, block := range claudeResponse.Content {
+				if block.Type == "tool_use" {
+					service.RememberClaudeToolUse(c, info.OriginModelName, info.GetChannelID(), block.Id)
+				}
 				if block.Type == "thinking" && block.Signature != "" {
 					service.RememberClaudeSignature(c, info.OriginModelName, info.GetChannelID(), sha256.Sum256([]byte(block.Signature)))
 				}

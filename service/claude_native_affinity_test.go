@@ -88,3 +88,42 @@ func TestExplicitClaudeBreakpointOrder(t *testing.T) {
 	require.NotEqual(t, key, prefix("a", "b", "x", "d", "user"))
 	require.NotEqual(t, key, prefix("a", "b", "c", "d", "assistant"))
 }
+
+func TestMovedClaudeToolResultBreakpoint(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_ROUTE_AFFINITY", "true")
+	const model = "claude-moving-tool"
+	const id = "toolu_test_move"
+	makeRequest := func(token int, body string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		common.SetContextKey(c, constant.ContextKeyUserId, 31)
+		common.SetContextKey(c, constant.ContextKeyTokenId, token)
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		return c
+	}
+	const start = `{"messages":[{"role":"user","content":[{"type":"text","text":"job","cache_control":{"type":"ephemeral"}}]}]}`
+	const next = `{"messages":[{"role":"user","content":[{"type":"text","text":"job"}]},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_test_move"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_test_move","content":"done","cache_control":{"type":"ephemeral"}}]}]}`
+	c := makeRequest(42, start)
+	GetPreferredChannelByAffinity(c, model, "default")
+	RecordChannelAffinity(c, 372)
+	t.Cleanup(func() { ClearCurrentChannelAffinityCache(c) })
+	RememberClaudeToolUse(c, model, 372, id)
+	for _, tc := range []struct {
+		token       int
+		group, body string
+		hit         bool
+	}{
+		{42, "default", next, true}, {43, "default", next, false}, {42, "other", next, false},
+		{42, "default", strings.Replace(next, `"id":"toolu_test_move"`, `"id":"unrelated"`, 1), false},
+		{42, "default", strings.ReplaceAll(next, id, "unknown"), false},
+	} {
+		ctx := makeRequest(tc.token, tc.body)
+		channel, hit := GetPreferredChannelByAffinity(ctx, model, tc.group)
+		require.Equal(t, tc.hit, hit)
+		if hit {
+			require.Equal(t, 372, channel)
+			meta, _ := getChannelAffinityMeta(ctx)
+			require.Equal(t, "tool_result_id_sha256", meta.KeySourceType)
+		}
+	}
+}

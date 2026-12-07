@@ -121,19 +121,64 @@ func RememberClaudeSignature(c *gin.Context, model string, channel int, digest [
 	}
 }
 
-func knownClaudeSignature(c *gin.Context, model, group string) (int, bool) {
+func claudeAffinityHistory(c *gin.Context) []ojson.Result {
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
-		return 0, false
+		return nil
 	}
 	fields, err := common.ReadBodyJSONFields(storage, "messages")
-	if err != nil {
-		return 0, false
+	if err != nil || (!strings.Contains(fields[0].Raw, "signature") && !strings.Contains(fields[0].Raw, "tool_result")) {
+		return nil
 	}
-	if !strings.Contains(fields[0].Raw, "signature") {
-		return 0, false
+	return fields[0].Array()
+}
+
+func claudeToolUseKey(c *gin.Context, model, group, id string) string {
+	return "claude tool use:" + claudeRouteDigest(c, model, group, "tool_use", id)
+}
+
+// Only upstream-issued tool calls create a binding. Like prompt affinity, this
+// is a routing preference. Provider cache writes and reads remain independent.
+func RememberClaudeToolUse(c *gin.Context, model string, channel int, id string) {
+	if channel <= 0 || id == "" || len(id) > 512 || !ClaudeNativeRouteEnabled(c, model) {
+		return
 	}
-	messages := fields[0].Array()
+	group := c.GetString(claudeRouteGroup)
+	if group == "" {
+		return
+	}
+	if err := getChannelAffinityCache().SetWithTTL(claudeToolUseKey(c, model, group, id), channel, time.Hour); err != nil {
+		common.SysError("could not record Claude tool channel affinity")
+	}
+}
+
+// Only the active tool round can affect routing. Parallel calls emitted in
+// the same assistant response share their issuing channel.
+func claudeReturnedToolID(history []ojson.Result) string {
+	if len(history) < 2 {
+		return ""
+	}
+	assistant, user := history[len(history)-2], history[len(history)-1]
+	if assistant.Get("role").Str != "assistant" || user.Get("role").Str != "user" {
+		return ""
+	}
+	issued := make(map[string]bool)
+	for _, block := range assistant.Get("content").Array() {
+		id := block.Get("id").Str
+		if block.Get("type").Str == "tool_use" && id != "" && len(id) <= 512 {
+			issued[id] = true
+		}
+	}
+	for _, block := range user.Get("content").Array() {
+		id := block.Get("tool_use_id").Str
+		if block.Get("type").Str == "tool_result" && issued[id] {
+			return id
+		}
+	}
+	return ""
+}
+
+func knownClaudeSignature(c *gin.Context, model, group string, messages []ojson.Result) (int, bool) {
 	checked := 0
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Get("role").String() != "assistant" {

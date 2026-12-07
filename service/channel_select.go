@@ -321,7 +321,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		if ClaudeNativeRouteEnabled(c, modelName) {
 			c.Set(claudeRouteGroup, retry.TokenGroup)
-			if owner, ok := knownClaudeSignature(c, modelName, retry.TokenGroup); ok && owner != pin.ChannelId {
+			if owner, ok := knownClaudeSignature(c, modelName, retry.TokenGroup, claudeAffinityHistory(c)); ok && owner != pin.ChannelId {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusConflict, Message: "signed_session_channel_conflict"}
 			}
 		}
