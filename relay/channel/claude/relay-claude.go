@@ -2,9 +2,11 @@ package claude
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"strings"
@@ -108,6 +110,11 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if reported != nil {
 		reported.observe(&claudeResponse, data)
+		if reported.signatures != nil {
+			if digest, complete := reported.signatures.observe(&claudeResponse); complete {
+				service.RememberClaudeSignature(c, info.OriginModelName, info.GetChannelID(), digest)
+			}
+		}
 	}
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
@@ -344,9 +351,49 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 }
 
+// The stream sends one content block at a time. Hash signature fragments as
+// they arrive and publish only on a matching block stop.
+type thinkingSignatureStream struct {
+	index    int
+	digest   hash.Hash
+	nonempty bool
+}
+
+func (s *thinkingSignatureStream) observe(event *dto.ClaudeResponse) (digest [sha256.Size]byte, complete bool) {
+	if event.Index == nil {
+		return
+	}
+	switch event.Type {
+	case "content_block_start":
+		*s = thinkingSignatureStream{index: *event.Index}
+		if block := event.ContentBlock; block != nil && block.Type == "thinking" {
+			s.digest = sha256.New()
+			if block.Signature != "" {
+				io.WriteString(s.digest, block.Signature)
+				s.nonempty = true
+			}
+		}
+	case "content_block_delta":
+		if s.digest != nil && s.index == *event.Index && event.Delta != nil && event.Delta.Type == "signature_delta" && event.Delta.Signature != "" {
+			io.WriteString(s.digest, event.Delta.Signature)
+			s.nonempty = true
+		}
+	case "content_block_stop":
+		if s.digest != nil && s.index == *event.Index {
+			if s.nonempty {
+				copy(digest[:], s.digest.Sum(nil))
+				complete = true
+			}
+			*s = thinkingSignatureStream{}
+		}
+	}
+	return
+}
+
 // Claude usage is cumulative. Decode sparse deltas into the previous report so
 // omitted input/cache fields survive and an explicit zero replaces the old value.
 type nativeStreamUsage struct {
+	signatures           *thinkingSignatureStream
 	reported             dto.ClaudeUsage
 	confirmed            *dto.Usage
 	needsBillingSnapshot bool
@@ -355,7 +402,7 @@ type nativeStreamUsage struct {
 func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
 	switch event.Type {
 	case "message_start":
-		*u = nativeStreamUsage{}
+		*u = nativeStreamUsage{signatures: u.signatures}
 		if event.Message != nil && event.Message.Usage != nil {
 			u.reported = *event.Message.Usage
 			u.needsBillingSnapshot = u.reported.BillingUsage != nil
@@ -404,6 +451,9 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	var reported *nativeStreamUsage
 	if native {
 		reported = &nativeStreamUsage{}
+		if service.ClaudeNativeRouteEnabled(c, info.OriginModelName) {
+			reported.signatures = &thinkingSignatureStream{}
+		}
 	}
 	var err *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
@@ -493,6 +543,13 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
+		if info.GetChannelType() == constant.ChannelTypeAnthropic && service.ClaudeNativeRouteEnabled(c, info.OriginModelName) {
+			for _, block := range claudeResponse.Content {
+				if block.Type == "thinking" && block.Signature != "" {
+					service.RememberClaudeSignature(c, info.OriginModelName, info.GetChannelID(), sha256.Sum256([]byte(block.Signature)))
+				}
+			}
+		}
 		responseData = data
 	case types.RelayFormatGemini:
 		{

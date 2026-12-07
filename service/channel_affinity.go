@@ -579,6 +579,14 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		userAgent = c.Request.UserAgent()
 	}
 
+	nativeClaude := ClaudeNativeRouteEnabled(c, modelName)
+	if nativeClaude {
+		c.Set(claudeRouteGroup, usingGroup)
+		if channel, ok := knownClaudeSignature(c, modelName, usingGroup); ok {
+			return channel, true
+		}
+	}
+
 	for _, rule := range setting.Rules {
 		if !matchAnyRegexCached(rule.ModelRegex, modelName) {
 			continue
@@ -592,9 +600,12 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		var affinityValue string
 		var usedSource operation_setting.ChannelAffinityKeySource
 		for _, src := range rule.KeySources {
-			affinityValue = extractChannelAffinityValue(c, src)
+			if nativeClaude && rule.ValueRegex == "" {
+				affinityValue, usedSource = claudeNativeSource(c, modelName, usingGroup, src)
+			} else {
+				affinityValue, usedSource = extractChannelAffinityValue(c, src), src
+			}
 			if affinityValue != "" {
-				usedSource = src
 				break
 			}
 		}
@@ -605,6 +616,9 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			continue
 		}
 
+		if nativeClaude && usedSource.Type == "gjson" && usedSource.Path == "metadata.user_id" {
+			affinityValue = claudeRouteDigest(c, modelName, usingGroup, "metadata", affinityValue)
+		}
 		ttlSeconds := rule.TTLSeconds
 		if ttlSeconds <= 0 {
 			ttlSeconds = setting.DefaultTTLSeconds
@@ -667,6 +681,9 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	if c == nil {
+		return false
+	}
+	if meta, ok := getChannelAffinityMeta(c); ok && meta.KeySourceType == "thinking_signature_sha256" {
 		return false
 	}
 	cacheKey, _, ok := getChannelAffinityContext(c)

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/QuantumNous/new-api/common"
@@ -330,5 +331,28 @@ func TestRequestPolicyRoutingDatabaseMatrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnavailableSignedChannelCannotFailOver(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_ROUTE_AFFINITY", "true")
+	modelManagementDB(t, "sqlite", "")
+	const modelName = "claude-unavailable-signed"
+	ctx := func() *gin.Context {
+		c := newPinRetryContext()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"unavailable-fixture"}]}]}`))
+		common.SetContextKey(c, constant.ContextKeyUserId, 123)
+		return c
+	}
+	first := ctx()
+	service.GetPreferredChannelByAffinity(first, modelName, "default")
+	service.RememberClaudeSignature(first, modelName, 45678, sha256.Sum256([]byte("unavailable-fixture")))
+	for range 2 {
+		c := ctx()
+		channel, _, err := service.SelectChannelForRequest(c, modelName, &service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: modelName})
+		require.Nil(t, channel)
+		require.NotNil(t, err)
+		require.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
+		require.Equal(t, "strict_session_binding_unavailable", err.Message)
 	}
 }

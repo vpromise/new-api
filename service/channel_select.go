@@ -319,6 +319,12 @@ func eligibleChannelGroup(c *gin.Context, group, modelName string, channelID int
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
+		if ClaudeNativeRouteEnabled(c, modelName) {
+			c.Set(claudeRouteGroup, retry.TokenGroup)
+			if owner, ok := knownClaudeSignature(c, modelName, retry.TokenGroup); ok && owner != pin.ChannelId {
+				return nil, "", &ChannelSelectError{StatusCode: http.StatusConflict, Message: "signed_session_channel_conflict"}
+			}
+		}
 		for _, lost := range overridden {
 			logger.LogWarn(c, common.LogText(
 				"channel pin overridden: winning_source=%s winning_channel_id=%d overridden_source=%s overridden_channel_id=%d",
