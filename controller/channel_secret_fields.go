@@ -82,16 +82,27 @@ func hasRepeatedChannelField(value gjson.Result) bool {
 }
 
 func headersOnlyReferenceCredentials(raw string) bool {
-	if hasRepeatedChannelField(gjson.Parse(raw)) {
+	if !gjson.Valid(raw) || hasRepeatedChannelField(gjson.Parse(raw)) {
 		return false
 	}
 
-	var headers map[string]string
-	if json.Unmarshal([]byte(raw), &headers) != nil {
+	var headers map[string]any
+	if common.UnmarshalJsonStr(raw, &headers) != nil {
 		return false
 	}
-	for _, v := range headers {
-		if v != "" && !publicHeaderReference.MatchString(v) {
+	for name, value := range headers {
+		switch v := value.(type) {
+		case nil:
+		case string:
+			if v != "" && !publicHeaderReference.MatchString(v) {
+				return false
+			}
+		case bool:
+			// The editor writes a boolean for the wildcard passthrough rule.
+			if strings.TrimSpace(name) != "*" {
+				return false
+			}
+		default:
 			return false
 		}
 	}

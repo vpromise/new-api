@@ -149,3 +149,33 @@ func TestChannelSecretFieldsSnapshotProtectsConcurrentRotation(t *testing.T) {
 	require.Equal(t, "new key", next.Key)
 	require.Equal(t, rotated, *next.HeaderOverride)
 }
+
+func TestChannelHeaderPassthroughSwitchRoundTrip(t *testing.T) {
+	const refs = `{"X-App":"{client_header:X-App}"}`
+	const enabled = `{"*":true,"X-App":"{client_header:X-App}"}`
+	for _, tc := range []struct{ name, stored, saved string }{
+		{"disable", enabled, refs},
+		{"enable", refs, enabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := model.Channel{Id: 7, HeaderOverride: common.GetPointer(tc.stored)}
+			view := stored
+			clearChannelInfo(&view)
+			require.JSONEq(t, tc.stored, *view.HeaderOverride)
+			view.HeaderOverride = common.GetPointer(tc.saved)
+			require.NoError(t, restoreChannelSecrets(&view, &stored))
+			clearChannelInfo(&view)
+			require.JSONEq(t, tc.saved, *view.HeaderOverride)
+		})
+	}
+}
+
+func TestChannelWildcardDoesNotExposePrivateHeaderOverrides(t *testing.T) {
+	raw := `{"*":true,"X-Custom":"private-fixture"}`
+	stored := model.Channel{Id: 7, HeaderOverride: &raw}
+	view := stored
+	clearChannelInfo(&view)
+	require.NotContains(t, *view.HeaderOverride, "private-fixture")
+	require.NoError(t, restoreChannelSecrets(&view, &stored))
+	require.Equal(t, raw, *view.HeaderOverride)
+}
