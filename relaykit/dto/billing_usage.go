@@ -314,8 +314,8 @@ func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 	writes := claudeUsage.GetCacheCreationTotalTokens()
 	input, output, reads := claudeUsage.InputTokens, claudeUsage.OutputTokens, claudeUsage.CacheReadInputTokens
 	if min(input, output, reads, writes, cacheCreation5m, cacheCreation1h) < 0 ||
-		cacheCreation5m > math.MaxInt-cacheCreation1h || input > math.MaxInt-output ||
-		input > math.MaxInt-reads || writes > math.MaxInt-input-reads {
+		cacheCreation5m > math.MaxInt-cacheCreation1h || cacheCreation5m+cacheCreation1h > writes ||
+		input > math.MaxInt-reads || writes > math.MaxInt-input-reads || output > math.MaxInt-input-reads-writes {
 		return nil
 	}
 

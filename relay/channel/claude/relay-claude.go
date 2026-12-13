@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -107,13 +108,9 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	rawUsage := mergeClaudeStreamCounters(info, &claudeResponse, data, claudeInfo.Usage)
 	if reported != nil {
-		reported.observe(&claudeResponse, data)
-		// Native deltas are cumulative. Seed the legacy positive-only formatter
-		// with the same cache snapshot used to settle interrupted streams.
-		if claudeResponse.Type == "message_delta" && claudeInfo.Usage != nil {
-			applyClaudeCacheUsage(claudeInfo.Usage, &reported.reported)
-		}
+		reported.observe(&claudeResponse, rawUsage)
 		if reported.signatures != nil {
 			switch claudeResponse.Type {
 			case "content_block_start":
@@ -313,7 +310,8 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content
 	// was streamed, so a refusal before any output keeps its zeros.
-	missingInputUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens == 0
+	totalInput := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens
+	missingInputUsage := totalInput == 0
 	missingOutputUsage := claudeInfo.Usage.CompletionTokens == 0 && claudeInfo.ResponseText.Len() > 0
 	if missingInputUsage || missingOutputUsage || !claudeInfo.Done {
 		if common.DebugEnabled {
@@ -323,12 +321,16 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 		fallback := service.ResponseText2Usage(c, claudeInfo.ResponseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		// Each tool_use block costs about 40 output tokens beyond its name and JSON
 		// input (measured on Claude Haiku 4.5 and Sonnet 5 agent turns).
-		fallback.CompletionTokens += claudeInfo.ToolUseCount * 40
-		if missingOutputUsage ||
-			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
+		if fallback.CompletionTokens >= 0 && claudeInfo.ToolUseCount <= (math.MaxInt-fallback.CompletionTokens)/40 {
+			fallback.CompletionTokens += claudeInfo.ToolUseCount * 40
+		}
+		// An estimate must not invalidate a measured snapshot. Account for
+		// cache reads and writes in the converted input total as well.
+		estimateOutput := missingOutputUsage || (!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens)
+		if estimateOutput && fallback.CompletionTokens >= 0 && totalInput <= math.MaxInt-fallback.CompletionTokens {
 			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
 		}
-		if missingInputUsage {
+		if missingInputUsage && fallback.PromptTokens >= 0 && claudeInfo.Usage.CompletionTokens <= math.MaxInt-fallback.PromptTokens {
 			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
 		}
 		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
@@ -413,67 +415,49 @@ func applyClaudeCacheUsage(dst *dto.Usage, src *dto.ClaudeUsage) {
 	dst.ClaudeCacheCreation1hTokens = src.GetCacheCreation1hTokens()
 }
 
-// Claude usage is cumulative. Decode sparse deltas into the previous report so
-// omitted input/cache fields survive and an explicit zero replaces the old value.
+// Track only confirmed terminal usage for an interrupted native stream.
 type nativeStreamUsage struct {
 	toolID               string
 	toolIndex            int
 	signatures           *thinkingSignatureStream
-	reported             dto.ClaudeUsage
+	thinking             *dto.ClaudeOutputTokensDetails
 	confirmed            *dto.Usage
 	needsBillingSnapshot bool
 }
 
-func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
+func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, raw ojson.Result) {
 	switch event.Type {
 	case "message_start":
 		*u = nativeStreamUsage{signatures: u.signatures}
 		if event.Message != nil && event.Message.Usage != nil {
-			u.reported = *event.Message.Usage
-			u.needsBillingSnapshot = u.reported.BillingUsage != nil
+			u.thinking = event.Message.Usage.OutputTokensDetails
+			u.needsBillingSnapshot = event.Message.Usage.BillingUsage != nil
 		}
 	case "message_delta":
 		if event.Usage == nil {
 			return
 		}
 		u.confirmed = nil
-		raw := ojson.Get(data, "usage")
 		// A provider billing snapshot belongs to its own event. Once the
 		// stream uses these snapshots, require one on the stopping delta.
 		u.needsBillingSnapshot = u.needsBillingSnapshot || event.Usage.BillingUsage != nil
-		u.reported.BillingUsage = nil
-		// Decode split objects into fresh storage. A new split replaces
-		// both lifetimes, while a missing or null split leaves them alone
-		// unless the aggregate changed (including a correction to zero).
-		previous := u.reported
-		u.reported.CacheCreation = nil
-		if common.Unmarshal([]byte(raw.Raw), &u.reported) != nil {
-			return
-		}
-		hasTotal := raw.Get("cache_creation_input_tokens").Type == ojson.Number
-		switch {
-		case u.reported.CacheCreation != nil:
-			if !hasTotal {
-				u.reported.CacheCreationInputTokens = 0
-			}
-		case hasTotal && u.reported.CacheCreationInputTokens != previous.GetCacheCreationTotalTokens():
-			u.reported.ClaudeCacheCreation5mTokens = 0
-			u.reported.ClaudeCacheCreation1hTokens = 0
-		default:
-			u.reported.CacheCreation = previous.CacheCreation
+		if event.Usage.OutputTokensDetails != nil {
+			u.thinking = event.Usage.OutputTokensDetails
 		}
 		if event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
 			return
 		}
-		if raw.Get("output_tokens").Type != ojson.Number || u.reported.OutputTokens < 0 {
+		if output := raw.Get("output_tokens"); output.Type != ojson.Number || output.Int() != int64(event.Usage.OutputTokens) {
 			return
 		}
-		billing := u.reported.BillingUsage
+		billing := event.Usage.BillingUsage
 		if billing == nil {
 			if u.needsBillingSnapshot {
 				return
 			}
-			billing = dto.NewClaudeMessagesBillingUsage(&u.reported)
+			snapshot := *event.Usage
+			snapshot.OutputTokensDetails = u.thinking
+			billing = dto.NewClaudeMessagesBillingUsage(&snapshot)
 		}
 		if billing != nil && !billing.Estimated {
 			usage, ok := billing.CanonicalUsage()
@@ -548,6 +532,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage = &dto.Usage{}
 	}
 	if claudeResponse.Usage != nil {
+		if info.GetChannelType() == constant.ChannelTypeAnthropic {
+			mergeClaudeCounters(claudeResponse.Usage, ojson.GetBytes(data, "usage"), nil)
+		}
 		claudeInfo.Usage.PromptTokens = claudeResponse.Usage.InputTokens
 		claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
 		claudeInfo.Usage.TotalTokens = claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens

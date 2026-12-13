@@ -415,11 +415,9 @@ func claudeBillingUsageFromSemanticUsage(usage *dto.Usage) *dto.BillingUsage {
 	if usage == nil {
 		return nil
 	}
-	cacheCreation5m, cacheCreation1h := sharedclaude.NormalizeCacheCreationSplit(
-		usage.PromptTokensDetails.CachedCreationTokens,
-		usage.ClaudeCacheCreation5mTokens,
-		usage.ClaudeCacheCreation1hTokens,
-	)
+	// Preserve the same reported lifetimes as JSON and interrupted streams.
+	// Apply any default lifetime only when pricing or converting for a client.
+	cacheCreation5m, cacheCreation1h := usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens
 	claudeUsage := &dto.ClaudeUsage{
 		InputTokens:              usage.PromptTokens,
 		CacheCreationInputTokens: usage.PromptTokensDetails.CachedCreationTokens,

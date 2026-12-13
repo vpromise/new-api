@@ -712,6 +712,41 @@ func TestNativeClaudeChannelParameterPreservesCallerPrompt(t *testing.T) {
 	}
 }
 
+func TestClaudeCacheCorrectionSettlement(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const name = "claude-opus-4-6"
+	const body = `{"model":"claude-opus-4-6","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","usage":{"input_tokens":77,"cache_creation":{"ephemeral_1h_input_tokens":2048}}}}` + "\n\n"
+	const correction = "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5,"cache_read_input_tokens":2048,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":2048}}}` + "\n\n"
+	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
+	const unchanged = "data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}` + "\n\n"
+	read := strings.Replace(start, `"cache_creation":{"ephemeral_1h_input_tokens":2048}`, `"cache_read_input_tokens":2048`, 1)
+	invalid := strings.Replace(unchanged, `"output_tokens":5`, `"output_tokens":5,"cache_read_input_tokens":-10000`, 1)
+	wires := []string{read + unchanged + stop, start + correction + stop, start + correction, read + invalid + stop, start + unchanged + stop}
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = name
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, wires[attempt-1])
+	}
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	var charges []int
+	for range wires {
+		res := h.sendWithHeaders(t, "/v1/messages", body, headers)
+		require.Equal(t, http.StatusOK, res.status, res.body)
+		require.Positive(t, res.quota)
+		assert.Equal(t, res.quota, res.log.Quota)
+		charges = append(charges, res.quota)
+	}
+	assert.Equal(t, charges[0], charges[1], "corrected cache write")
+	assert.Equal(t, charges[0], charges[2], "interrupted after correction")
+	assert.Equal(t, charges[0], charges[3], "invalid update keeps last valid read")
+	assert.Greater(t, charges[4], charges[0], "uncorrected 1h writes still cost more than reads")
+}
+
 func TestClaudeInterruptedStreamSettlement(t *testing.T) {
 	// Exercise real reservation, settlement and refund, including the case
 	// where the handler returns a client error after a confirmed usage report.
@@ -745,6 +780,8 @@ func TestClaudeInterruptedStreamSettlement(t *testing.T) {
 		{"confirmed_then_eof", start + delta, 200, 5, false},
 		{"confirmed_then_error", start + delta + failure, 200, 5, false},
 		{"zero_reported_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":0`, 1), 200, 0, false},
+		{"negative_final_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":-1`, 1), 200, -1, false},
+		{"overflow_final_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":9223372036854775807`, 1), 200, -1, false},
 		{"no_final_usage", start + strings.Replace(delta, `"output_tokens":5`, "", 1), 200, -1, false},
 		{"no_stop_reason", start + strings.Replace(delta, `"end_turn"`, "null", 1), 200, -1, false},
 		{"estimated_final", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":5,"billing_usage":{"estimated":true}`, 1), 200, -1, false},

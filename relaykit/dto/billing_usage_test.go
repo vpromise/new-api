@@ -65,6 +65,8 @@ func TestClaudeCacheBillingUsage(t *testing.T) {
 	for _, bad := range []ClaudeUsage{
 		{InputTokens: 1, CacheReadInputTokens: math.MaxInt},
 		{InputTokens: 1, CacheCreationInputTokens: math.MaxInt},
+		{OutputTokens: 1, CacheReadInputTokens: math.MaxInt},
+		{CacheCreationInputTokens: 10, ClaudeCacheCreation1hTokens: 36},
 		{CacheCreation: &ClaudeCacheCreationUsage{Ephemeral5mInputTokens: math.MaxInt, Ephemeral1hInputTokens: 1}},
 		{InputTokens: 2, CacheReadInputTokens: -1},
 	} {

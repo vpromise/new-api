@@ -2,6 +2,7 @@ package claude
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,7 @@ func commonPointer[T any](value T) *T {
 func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
+		channel                                  int
 		name, startUsage, deltaUsage, stopReason string // no deltaUsage: the stream broke before message_delta
 		streamText                               bool
 		wantInput, wantOutput                    int
@@ -35,12 +37,16 @@ func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 		{name: "cache-only refusal keeps zeros", startUsage: `{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":20000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20000}}`, deltaUsage: `{"output_tokens":0}`, stopReason: "refusal"},
 		{name: "broken stream keeps cache-only input", startUsage: `{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":50000}`, streamText: true, wantOutput: 2, wantLocalCount: true},
 		{name: "zeros after streamed text are estimated", startUsage: `{"input_tokens":0,"output_tokens":0}`, deltaUsage: `{"output_tokens":0}`, stopReason: "end_turn", streamText: true, wantInput: 1200, wantOutput: 2, wantLocalCount: true},
+		{channel: constant.ChannelTypeAnthropic, name: "estimate cannot overflow measured prompt", startUsage: fmt.Sprintf(`{"input_tokens":%d}`, math.MaxInt), deltaUsage: `{"output_tokens":0}`, stopReason: "end_turn", streamText: true, wantInput: math.MaxInt, wantLocalCount: true},
+		{channel: constant.ChannelTypeAnthropic, name: "estimate cannot overflow measured output", startUsage: `{"input_tokens":0}`, deltaUsage: fmt.Sprintf(`{"output_tokens":%d}`, math.MaxInt), stopReason: "end_turn", wantOutput: math.MaxInt, wantLocalCount: true},
+		{channel: constant.ChannelTypeAnthropic, name: "zero placeholder retains measured input", startUsage: `{"input_tokens":1000,"output_tokens":1}`, deltaUsage: `{"input_tokens":0,"output_tokens":50}`, stopReason: "end_turn", streamText: true, wantInput: 1000, wantOutput: 50},
+		{channel: constant.ChannelTypeAnthropic, name: "corrected cache-only prompt clears direct input", startUsage: `{"input_tokens":1000,"output_tokens":1}`, deltaUsage: `{"input_tokens":0,"cache_read_input_tokens":1000,"output_tokens":50}`, stopReason: "end_turn", streamText: true, wantInput: 0, wantOutput: 50},
 		{name: "zero delta input keeps start input", startUsage: `{"input_tokens":1000,"output_tokens":1}`, deltaUsage: `{"input_tokens":0,"output_tokens":50}`, stopReason: "end_turn", streamText: true, wantInput: 1000, wantOutput: 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-8"}}
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tc.channel, UpstreamModelName: "claude-opus-4-8"}}
 			info.SetEstimatePromptTokens(1200)
 			state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
 			start := fmt.Sprintf(`{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":%s}}`, tc.startUsage)
