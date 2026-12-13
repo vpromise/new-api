@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -40,12 +41,9 @@ func Distribute() func(c *gin.Context) {
 			}
 		}()
 		constraints := service.GetChannelConstraints(c)
-		constraints.AddFilter(taskdto.ChannelFilter{
-			Kind:        taskdto.FilterRequestPath,
-			RequestPath: c.Request.URL.Path,
-		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
-		if common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path) && strings.TrimSpace(c.GetHeader("anthropic-version")) == "" {
+		nativeClaude := common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path)
+		if nativeClaude && strings.TrimSpace(c.GetHeader("anthropic-version")) == "" {
 			abortWithOpenAiMessage(c, http.StatusBadRequest, "anthropic-version: header is required")
 			return
 		}
@@ -59,6 +57,17 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		// Use one model identity for token limits, channel selection, retries
+		// and pricing. Only the native relay needs the original suffix.
+		pathFilter := taskdto.ChannelFilter{Kind: taskdto.FilterRequestPath, RequestPath: c.Request.URL.Path}
+		if nativeClaude {
+			if base, suffix := reasoning.SplitNativeClaudeSuffix(modelRequest.Model); suffix != "" {
+				modelRequest.Model = base
+				common.SetContextKey(c, constant.ContextKeyClaudeThinkingSuffix, suffix)
+				pathFilter.RequireAnthropic = true
+			}
+		}
+		constraints.AddFilter(pathFilter)
 		_, pinned, _ := constraints.ResolvedPin()
 		// An owned original task fixes routing, but grants no authority for a new submission.
 		_, submittingFromOrigin := common.GetContextKey(c, constant.ContextKeyOriginTasks)

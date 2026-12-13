@@ -132,3 +132,18 @@ func TestExemptAtNameIsOpaqueForBillingIdentity(t *testing.T) {
 	assert.Equal(t, "kimi-k2-thinking", BaseModelName("kimi-k2-thinking"))
 	assert.Empty(t, CanonicalBillingModelNames("kimi-k2-thinking"))
 }
+
+func TestSplitNativeClaudeSuffix(t *testing.T) {
+	const model = "claude-opus-4-6"
+	for _, tail := range []string{"minimal", "low", "medium", "HIGH", "xhigh", "max", "none", "auto", "0", "-1", "8192"} {
+		suffix := "(" + tail + ")"
+		base, got := SplitNativeClaudeSuffix(model + suffix)
+		assert.Equal(t, model, base)
+		assert.Equal(t, suffix, got)
+	}
+	for _, name := range []string{model, "other(high)", "vendor/" + model + "(high)", "claude-(high)", model + "()", model + "(hi)", model + "(high)(low)", model + "(-2)", model + "(1.5)", model + "(9223372036854775808)", model + "(high) ", model + "@effort:low(high)"} {
+		base, got := SplitNativeClaudeSuffix(name)
+		assert.Equal(t, name, base)
+		assert.Empty(t, got)
+	}
+}

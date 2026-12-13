@@ -4,11 +4,32 @@
 package reasoning
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 )
+
+var nativeClaudeThinkingSuffix = regexp.MustCompile(`^(claude-[A-Za-z0-9][A-Za-z0-9.-]*)\(([a-zA-Z]+|-1|[0-9]+)\)$`)
+
+// SplitNativeClaudeSuffix keeps the original wire spelling for the native
+// relay. Unknown or compound tails remain part of the model ID.
+func SplitNativeClaudeSuffix(name string) (string, string) {
+	match := nativeClaudeThinkingSuffix.FindStringSubmatch(name)
+	if match == nil || model_setting.ShouldPreserveThinkingSuffix(name) || model_setting.ShouldPreserveThinkingSuffix(match[1]) {
+		return name, ""
+	}
+	switch strings.ToLower(match[2]) {
+	case "minimal", "low", "medium", "high", "xhigh", "max", "none", "auto", "-1":
+	default:
+		if _, err := strconv.Atoi(match[2]); err != nil {
+			return name, ""
+		}
+	}
+	return match[1], name[len(match[1]):]
+}
 
 var (
 	EffortSuffixes           = kitreasoning.EffortSuffixes

@@ -842,3 +842,73 @@ func TestClaudeModelMappingUsesSameModelForBothEndpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeClaudeThinkingSuffix(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const base = "claude-opus-4-6"
+	const body = `{ "model":"claude-opus-4-6(high)", "max_tokens":128, "messages":[{"role":"user","content":"hello"}] }`
+	headers := http.Header{"X-Api-Key": {relayTestToken}, "Anthropic-Version": {"2023-06-01"}, "Content-Type": {"application/json"}}
+	for _, tc := range []struct {
+		name, mapped, upstream string
+		passthrough            bool
+	}{
+		{"unchanged", "", base + "(high)", true},
+		{"mapped", "claude-sonnet-4-6", "claude-sonnet-4-6(high)", true},
+		{"converted", "claude-sonnet-4-6", "claude-sonnet-4-6(high)", false},
+		{"mapped effort wins", "claude-sonnet-4-6(low)", "claude-sonnet-4-6(low)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture-key")
+			ch.Models = base
+			if tc.mapped != "" {
+				ch.ModelMapping = common.GetPointer(`{"` + base + `":"` + tc.mapped + `"}`)
+			}
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			h.install(t, ch)
+			other := h.newChannel(constant.ChannelTypeOpenAI, "other-key")
+			other.Models, other.Priority = base, common.GetPointer(int64(10))
+			require.NoError(t, other.Insert())
+			model.InitChannelCache()
+			h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(r.URL, "count_tokens") {
+					_, _ = io.WriteString(w, `{"input_tokens":137}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
+			}
+			limit := func(name string) {
+				require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID).Updates(map[string]any{"model_limits_enabled": true, "model_limits": name}).Error)
+			}
+			if tc.name == "unchanged" {
+				for _, name := range []string{base + "(bogus)", base + "(high)(low)", "claude-unknown(high)"} {
+					missing := h.sendWithHeaders(t, "/v1/messages", strings.Replace(body, base+"(high)", name, 1), headers)
+					require.Equal(t, http.StatusNotFound, missing.status, missing.body)
+				}
+			}
+			limit("claude-haiku-4-5")
+			blocked := h.sendWithHeaders(t, "/v1/messages", body, headers)
+			require.Equal(t, http.StatusForbidden, blocked.status, blocked.body)
+			require.Empty(t, h.upstream.captured())
+			limit(base)
+			count := h.sendWithHeaders(t, constant.ClaudeCountTokensPath, body, headers)
+			require.Equal(t, http.StatusOK, count.status, count.body)
+			assert.Zero(t, count.quota)
+			assert.Zero(t, count.log.Id)
+			out := h.sendWithHeaders(t, "/v1/messages", body, headers)
+			require.Equal(t, http.StatusOK, out.status, out.body)
+			assert.Positive(t, out.quota)
+			assert.Equal(t, base, out.log.ModelName)
+			sent := h.upstream.captured()
+			require.Len(t, sent, 2)
+			for _, req := range sent {
+				assert.Equal(t, "fixture-key", req.Header.Get("X-Api-Key"))
+				assert.Equal(t, tc.upstream, gjson.Get(req.Body, "model").Str)
+				if tc.passthrough && tc.mapped == "" {
+					assert.Equal(t, body, req.Body)
+				}
+			}
+		})
+	}
+}

@@ -43,6 +43,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
 	}
+	restoreClaudeThinkingSuffix(c, info, request)
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
@@ -191,6 +192,19 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	return nil
 }
 
+// A channel mapping with an explicit effort takes precedence over the client.
+// Unmapped pass-through requests still use their original bytes.
+func restoreClaudeThinkingSuffix(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) {
+	suffix := common.GetContextKeyString(c, constant.ContextKeyClaudeThinkingSuffix)
+	if suffix == "" || info.ChannelType != constant.ChannelTypeAnthropic || strings.ContainsAny(info.UpstreamModelName, "()@") {
+		return
+	}
+	info.UpstreamModelName += suffix
+	if request != nil {
+		request.SetModelName(info.UpstreamModelName)
+	}
+}
+
 // Both native endpoints must send the same resolved model. Keep the caller's
 // body replayable across channel attempts, and leave all other fields on wire.
 func claudeStoredRequest(c *gin.Context, info *relaycommon.RelayInfo) (common.BodyStorage, io.Closer, *types.NewAPIError) {
@@ -228,6 +242,7 @@ func CountClaudeTokens(c *gin.Context, info *relaycommon.RelayInfo) (int64, *typ
 	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
 		return 0, types.NewError(err, types.ErrorCodeChannelModelMappedError)
 	}
+	restoreClaudeThinkingSuffix(c, info, nil)
 
 	// The request hook may reject a count. Its generation-effort setting is
 	// only applied by inference adapters.
