@@ -892,3 +892,72 @@ func TestConvertResponseToResponsesRestoresRecordedCustomTools(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeReasoningBreakdownAcrossStreamAndResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last *dto.ClaudeOutputTokensDetails
+		want int
+	}{
+		{"sparse", nil, 3},
+		{"explicit zero", &dto.ClaudeOutputTokensDetails{}, 0},
+		{"corrected", &dto.ClaudeOutputTokensDetails{ThinkingTokens: 4}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &ClaudeResponseInfo{}
+			first := &dto.ClaudeUsage{InputTokens: 10, OutputTokens: 5, OutputTokensDetails: &dto.ClaudeOutputTokensDetails{ThinkingTokens: 3}}
+			require.True(t, FormatClaudeResponseInfo(&dto.ClaudeResponse{Type: "message_start", Message: &dto.ClaudeMediaMessage{Usage: first}}, nil, info))
+			require.True(t, FormatClaudeResponseInfo(&dto.ClaudeResponse{Type: "message_delta", Usage: &dto.ClaudeUsage{OutputTokens: 8, OutputTokensDetails: tc.last}}, nil, info))
+			FinalizeClaudeStreamBillingUsage(info)
+			snapshot := info.Usage.BillingUsage
+			require.NotNil(t, snapshot)
+			require.NotNil(t, snapshot.ClaudeUsage)
+			require.NotNil(t, snapshot.ClaudeUsage.OutputTokensDetails)
+			canonical, ok := snapshot.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.want, canonical.CompletionTokenDetails.ReasoningTokens)
+			assert.Equal(t, 18, canonical.TotalTokens)
+			wire := UsageFromChatUsage(UsageFromClaudeUsage(info.Usage))
+			require.NotNil(t, wire.OutputTokensDetails)
+			assert.Equal(t, tc.want, wire.OutputTokensDetails.ReasoningTokens)
+			assert.Equal(t, 18, wire.TotalTokens)
+		})
+	}
+}
+
+func TestNativeResponsesReasoningUsageSurvivesNormalization(t *testing.T) {
+	src := &dto.Usage{InputTokens: 10, OutputTokens: 8, OutputTokensDetails: &dto.OutputTokenDetails{ReasoningTokens: 4}}
+	chat := UsageFromResponsesUsage(src)
+	assert.Equal(t, 4, chat.CompletionTokenDetails.ReasoningTokens)
+	src.OutputTokensDetails.ReasoningTokens = 1
+	canonical, ok := chat.BillingUsage.CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 4, canonical.CompletionTokenDetails.ReasoningTokens)
+	assert.Equal(t, 18, canonical.TotalTokens)
+}
+
+func TestClaudeThinkingUsageBeforeOutputCount(t *testing.T) {
+	info := &ClaudeResponseInfo{}
+	early := &dto.ClaudeUsage{InputTokens: 10, OutputTokensDetails: &dto.ClaudeOutputTokensDetails{ThinkingTokens: 4}}
+	require.True(t, FormatClaudeResponseInfo(&dto.ClaudeResponse{Type: "message_start", Message: &dto.ClaudeMediaMessage{Usage: early}}, nil, info))
+	require.True(t, FormatClaudeResponseInfo(&dto.ClaudeResponse{Type: "message_delta", Usage: &dto.ClaudeUsage{OutputTokens: 7}}, nil, info))
+	assert.Equal(t, 4, info.Usage.CompletionTokenDetails.ReasoningTokens)
+	assert.Equal(t, 17, info.Usage.TotalTokens)
+}
+
+func TestClaudeMessagesToResponsesThinkingUsage(t *testing.T) {
+	text := "OK"
+	response := &dto.ClaudeResponse{
+		Id: "msg_test", Type: "message", Role: "assistant", Model: "claude-test", StopReason: "end_turn",
+		Content: []dto.ClaudeMediaMessage{{Type: "text", Text: &text}},
+		Usage:   &dto.ClaudeUsage{InputTokens: 10, OutputTokens: 7, OutputTokensDetails: &dto.ClaudeOutputTokensDetails{ThinkingTokens: 4}},
+	}
+	got, err := ConvertResponse(nil, nil, types.RelayFormatOpenAIResponses, response)
+	require.NoError(t, err)
+	require.IsType(t, &dto.OpenAIResponsesResponse{}, got.Value)
+	usage := got.Value.(*dto.OpenAIResponsesResponse).Usage
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.OutputTokensDetails)
+	assert.Equal(t, 4, usage.OutputTokensDetails.ReasoningTokens)
+	assert.Equal(t, 17, usage.TotalTokens)
+}

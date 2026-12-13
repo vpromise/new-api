@@ -73,6 +73,11 @@ func MergeUsageNonZero(current *Usage, incoming *Usage) *Usage {
 		current.CompletionTokenDetails.ReasoningTokens = incoming.CompletionTokenDetails.ReasoningTokens
 	}
 
+	if incoming.OutputTokensDetails != nil {
+		details := *incoming.OutputTokensDetails
+		current.OutputTokensDetails = &details
+		current.CompletionTokenDetails.ReasoningTokens = details.ReasoningTokens
+	}
 	if incoming.UsageSemantic != "" {
 		current.UsageSemantic = incoming.UsageSemantic
 	}

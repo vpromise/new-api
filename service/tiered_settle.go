@@ -189,8 +189,7 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 		return snap, nil
 	}
 
-	estimatedQuotaAfterGroup := snap.EstimatedQuotaBeforeGroup * groupRatio
-	estimatedQuota, err := billingexpr.QuotaRoundStrict(estimatedQuotaAfterGroup)
+	estimatedQuota, err := billingexpr.EstimatedGroupQuota(snap.EstimatedQuotaBeforeGroup, groupRatio)
 	if err != nil {
 		return nil, err
 	}

@@ -268,6 +268,9 @@ func (usage *BillingUsage) CanonicalUsage() (*Usage, bool) {
 
 func (usage *BillingUsage) canonicalOpenAIUsage() *Usage {
 	canonical := cloneOpenAIUsage(usage.OpenAIUsage)
+	if canonical.OutputTokensDetails != nil && strings.EqualFold(usage.Source, BillingUsageSourceOAIResponses) {
+		canonical.CompletionTokenDetails.ReasoningTokens = canonical.OutputTokensDetails.ReasoningTokens
+	}
 	if canonical.InputTokensDetails != nil {
 		// InputTokensDetails fills fields that PromptTokensDetails omitted;
 		// existing PromptTokensDetails values stay canonical on overlap.
@@ -325,6 +328,7 @@ func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 		ClaudeCacheCreation5mTokens: cacheCreation5m,
 		ClaudeCacheCreation1hTokens: cacheCreation1h,
 	}
+	canonical.CompletionTokenDetails.ReasoningTokens = claudeUsage.GetThinkingTokens()
 	canonical.PromptTokensDetails.CachedTokens = claudeUsage.CacheReadInputTokens
 	canonical.PromptTokensDetails.CachedCreationTokens = claudeUsage.CacheCreationInputTokens
 	return canonical
@@ -393,6 +397,10 @@ func cloneOpenAIUsage(usage *Usage) *Usage {
 	if usage.InputTokensDetails != nil {
 		inputTokensDetails := usage.InputTokensDetails.Clone()
 		clone.InputTokensDetails = &inputTokensDetails
+	}
+	if usage.OutputTokensDetails != nil {
+		details := *usage.OutputTokensDetails
+		clone.OutputTokensDetails = &details
 	}
 	return &clone
 }

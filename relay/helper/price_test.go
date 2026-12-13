@@ -802,3 +802,61 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+// A half unit must round the same way on first reservation, retries and settlement.
+func TestTieredBillingHalfUnit(t *testing.T) {
+	previous := config.GlobalConfig.ExportAllConfigs()
+	originalUnit := common.QuotaPerUnit
+	t.Cleanup(func() {
+		common.QuotaPerUnit = originalUnit
+		require.NoError(t, config.GlobalConfig.LoadFromDB(previous))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":    `{"tokens":"tiered_expr","images":"tiered_expr"}`,
+		"billing_setting.billing_expr":    `{"tokens":"tier(\"text\", p + cr * 0.2 + c * 10)","images":"tier(\"image\", fixed(0.001315)) * image_count"}`,
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	for _, tc := range []struct {
+		name, model                 string
+		unit, ratio, multiplier     float64
+		prompt, first, retry, final int
+	}{
+		{"cache usage", "tokens", 500000, 1, 1, 991, 496, 496, 496},
+		{"custom unit", "tokens", 290000, 1, 1, 50, 15, 15, 15},
+		{"new group", "tokens", 500000, 0.29, 1, 100, 50, 15, 15},
+		{"reservation only", "tokens", 500000, 1, 0.29, 100, 15, 15, 50},
+		{"new image count", "images", 500000, 1, 2, 0, 658, 1973, 1973},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.QuotaPerUnit = tc.unit
+			operation_setting.GetQuotaSetting().PreConsumeMultiplier = tc.multiplier
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: tc.model, UserGroup: "default", UsingGroup: "default", BillingRequestInput: &billingexpr.RequestInput{}}
+			price, err := ModelPriceHelper(ctx, info, tc.prompt, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.first, price.QuotaToPreConsume)
+			snap := info.TieredBillingSnapshot
+			require.NotNil(t, snap)
+			info.Billing = &priceTestReservation{held: price.QuotaToPreConsume}
+			info.PriceData.GroupRatioInfo.GroupRatio = tc.ratio
+			request := *info.BillingRequestInput
+			params := billingexpr.TokenParams{P: float64(tc.prompt)}
+			if tc.model == "images" {
+				count := 3
+				request.ImageCount = &count
+				require.Nil(t, service.PrepareImageBillingForRequest(ctx, info, count))
+				assert.Equal(t, tc.retry, info.Billing.GetPreConsumedQuota())
+			} else {
+				require.Nil(t, service.PrepareTieredBillingForSelectedGroup(ctx, info))
+				if tc.name == "cache usage" {
+					params = billingexpr.TokenParams{P: 26, CR: 4575, C: 5}
+				}
+			}
+			assert.Equal(t, tc.retry, snap.EstimatedQuotaAfterGroup)
+			result, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, request)
+			require.NoError(t, err)
+			assert.Equal(t, tc.final, result.ActualQuotaAfterGroup)
+		})
+	}
+}

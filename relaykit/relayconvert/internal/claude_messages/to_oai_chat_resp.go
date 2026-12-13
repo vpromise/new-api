@@ -26,6 +26,9 @@ type ClaudeResponseInfo struct {
 	// Only snapshots synthesized from partial display usage may be refreshed by
 	// later display deltas. Serialized BillingUsage always remains authoritative.
 	billingUsageSynthesized bool
+
+	// A cumulative breakdown can arrive before the corresponding output count.
+	thinkingDetails *dto.ClaudeOutputTokensDetails
 }
 
 func StopReasonClaudeToOpenAI(reason string) string {
@@ -289,6 +292,17 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	return &fullTextResponse
 }
 
+// Claude's cumulative thinking count is part of output_tokens. A missing
+// breakdown keeps the last observation, while an explicit zero replaces it.
+func applyClaudeThinkingTokens(usage *dto.Usage, details *dto.ClaudeOutputTokensDetails) {
+	if details == nil {
+		return
+	}
+	tokens := min(max(details.ThinkingTokens, 0), max(usage.CompletionTokens, 0))
+	usage.CompletionTokenDetails.ReasoningTokens = tokens
+	usage.OutputTokensDetails = &dto.OutputTokenDetails{ReasoningTokens: tokens}
+}
+
 func UsageFromClaudeAPIUsage(usage *dto.ClaudeUsage) *dto.Usage {
 	if usage == nil {
 		return &dto.Usage{}
@@ -307,7 +321,7 @@ func UsageFromClaudeAPIUsage(usage *dto.ClaudeUsage) *dto.Usage {
 	semanticUsage.PromptTokensDetails.CachedCreationTokens = usage.CacheCreationInputTokens
 	semanticUsage.ClaudeCacheCreation5mTokens = usage.GetCacheCreation5mTokens()
 	semanticUsage.ClaudeCacheCreation1hTokens = usage.GetCacheCreation1hTokens()
-	semanticUsage.CompletionTokenDetails.ReasoningTokens = usage.GetThinkingTokens()
+	applyClaudeThinkingTokens(semanticUsage, usage.OutputTokensDetails)
 	return UsageFromClaudeUsage(semanticUsage)
 }
 
@@ -412,6 +426,9 @@ func claudeBillingUsageFromSemanticUsage(usage *dto.Usage) *dto.BillingUsage {
 		CacheReadInputTokens:     usage.PromptTokensDetails.CachedTokens,
 		OutputTokens:             usage.CompletionTokens,
 	}
+	if usage.OutputTokensDetails != nil || usage.CompletionTokenDetails.ReasoningTokens > 0 {
+		claudeUsage.OutputTokensDetails = &dto.ClaudeOutputTokensDetails{ThinkingTokens: usage.CompletionTokenDetails.ReasoningTokens}
+	}
 	if cacheCreation5m > 0 || cacheCreation1h > 0 {
 		claudeUsage.CacheCreation = &dto.ClaudeCacheCreationUsage{
 			Ephemeral5mInputTokens: cacheCreation5m,
@@ -425,6 +442,11 @@ func updateClaudeStreamBillingUsage(claudeUsage *dto.ClaudeUsage, claudeInfo *Cl
 	if claudeUsage == nil || claudeInfo == nil || claudeInfo.Usage == nil {
 		return
 	}
+	if claudeUsage.OutputTokensDetails != nil {
+		details := *claudeUsage.OutputTokensDetails
+		claudeInfo.thinkingDetails = &details
+	}
+	applyClaudeThinkingTokens(claudeInfo.Usage, claudeInfo.thinkingDetails)
 	if billingUsage := dto.CloneBillingUsage(claudeUsage.BillingUsage); billingUsage != nil {
 		claudeInfo.Usage.BillingUsage = billingUsage
 		if terminal || claudeUsage.OutputTokens > 0 {
@@ -452,6 +474,7 @@ func FinalizeClaudeStreamBillingUsage(claudeInfo *ClaudeResponseInfo) {
 		return
 	}
 
+	applyClaudeThinkingTokens(claudeInfo.Usage, claudeInfo.thinkingDetails)
 	billingUsage := claudeBillingUsageFromSemanticUsage(claudeInfo.Usage)
 	if billingUsage != nil && !claudeInfo.Done {
 		billingUsage.Estimated = true
@@ -516,7 +539,6 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 			claudeInfo.Usage.ClaudeCacheCreation5mTokens = messageUsage.GetCacheCreation5mTokens()
 			claudeInfo.Usage.ClaudeCacheCreation1hTokens = messageUsage.GetCacheCreation1hTokens()
 			claudeInfo.Usage.CompletionTokens = messageUsage.OutputTokens
-			claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens = messageUsage.GetThinkingTokens()
 			updateClaudeStreamBillingUsage(messageUsage, claudeInfo, false)
 		}
 	} else if claudeResponse.Type == "content_block_delta" {
@@ -551,14 +573,6 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 			}
 			if claudeResponse.Usage.OutputTokens > 0 {
 				claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
-			}
-			// message_delta usage is cumulative: a reported breakdown (even 0)
-			// replaces the earlier count; an absent one keeps it.
-			if claudeResponse.Usage.OutputTokensDetails != nil {
-				claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens = min(
-					max(claudeResponse.Usage.OutputTokensDetails.ThinkingTokens, 0),
-					max(claudeInfo.Usage.CompletionTokens, 0),
-				)
 			}
 			claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
 			updateClaudeStreamBillingUsage(claudeResponse.Usage, claudeInfo, true)
