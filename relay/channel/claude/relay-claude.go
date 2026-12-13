@@ -31,16 +31,6 @@ func stopReasonClaude2OpenAI(reason string) string {
 	return relayconvert.StopReasonClaudeToOpenAI(reason)
 }
 
-func maybeMarkClaudeRefusal(c *gin.Context, info *relaycommon.RelayInfo, stopReason string) {
-	if c == nil {
-		return
-	}
-	if strings.EqualFold(stopReason, "refusal") {
-		info.PerformanceBusinessRejection = true
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "claude_stop_reason=refusal")
-	}
-}
-
 func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCompletionsStreamResponse {
 	return relayconvert.StreamResponseClaude2OpenAI(claudeResponse)
 }
@@ -111,19 +101,22 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	rawUsage := mergeClaudeStreamCounters(info, &claudeResponse, data, claudeInfo.Usage)
 	if reported != nil {
 		reported.observe(&claudeResponse, rawUsage)
-		if reported.signatures != nil {
-			switch claudeResponse.Type {
-			case "content_block_start":
-				reported.toolID = ""
-				if block := claudeResponse.ContentBlock; block != nil && block.Type == "tool_use" && claudeResponse.Index != nil {
-					reported.toolID, reported.toolIndex = block.Id, *claudeResponse.Index
-				}
-			case "content_block_stop":
-				if reported.toolID != "" && claudeResponse.Index != nil && *claudeResponse.Index == reported.toolIndex {
-					service.RememberClaudeToolUse(c, info.OriginModelName, info.GetChannelID(), reported.toolID)
-					reported.toolID = ""
-				}
+		switch claudeResponse.Type {
+		case "content_block_start":
+			reported.toolID = ""
+			if block := claudeResponse.ContentBlock; block != nil && block.Type == "tool_use" && claudeResponse.Index != nil && len(block.Id) <= 512 {
+				reported.toolID, reported.toolIndex = block.Id, *claudeResponse.Index
 			}
+		case "content_block_stop":
+			if reported.toolID != "" && claudeResponse.Index != nil && *claudeResponse.Index == reported.toolIndex {
+				service.ObserveClaudeToolCall(c, info, reported.toolID)
+				if reported.signatures != nil {
+					service.RememberClaudeToolUse(c, info.OriginModelName, info.GetChannelID(), reported.toolID)
+				}
+				reported.toolID = ""
+			}
+		}
+		if reported.signatures != nil {
 			if digest, complete := reported.signatures.observe(&claudeResponse); complete {
 				service.RememberClaudeSignature(c, info.OriginModelName, info.GetChannelID(), digest)
 			}
@@ -132,12 +125,7 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
 	}
-	if claudeResponse.StopReason != "" {
-		maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
-	}
-	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
-		maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
-	}
+	observeClaudeResponse(c, info, &claudeResponse, rawUsage, data, nil)
 	if claudeResponse.Type == "message_stop" {
 		info.StreamStatus.MarkCompleted()
 	}
@@ -527,13 +515,13 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	info.ObserveResponseModel(claudeResponse.Model)
-	maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
+	rawUsage := ojson.GetBytesNoCopy(data, "usage")
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
 	}
 	if claudeResponse.Usage != nil {
 		if info.GetChannelType() == constant.ChannelTypeAnthropic {
-			mergeClaudeCounters(claudeResponse.Usage, ojson.GetBytes(data, "usage"), nil)
+			mergeClaudeCounters(claudeResponse.Usage, rawUsage, nil)
 		}
 		claudeInfo.Usage.PromptTokens = claudeResponse.Usage.InputTokens
 		claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
@@ -546,6 +534,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		applyClaudeCacheUsage(claudeInfo.Usage, claudeResponse.Usage)
 		claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens = claudeResponse.Usage.GetThinkingTokens()
 	}
+	observeClaudeResponse(c, info, &claudeResponse, rawUsage, "", data)
 	var responseData []byte
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:

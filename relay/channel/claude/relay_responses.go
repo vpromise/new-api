@@ -106,12 +106,6 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			return
 		}
 
-		if claudeResponse.StopReason != "" {
-			maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
-		}
-		if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
-			maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
-		}
 		if claudeResponse.Type == "message_stop" {
 			info.StreamStatus.MarkCompleted()
 		}
@@ -119,7 +113,8 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			info.ObserveResponseModel(claudeResponse.Message.Model)
 			info.UpstreamModelName = claudeResponse.Message.Model
 		}
-		mergeClaudeStreamCounters(info, &claudeResponse, data, claudeInfo.Usage)
+		rawUsage := mergeClaudeStreamCounters(info, &claudeResponse, data, claudeInfo.Usage)
+		observeClaudeResponse(c, info, &claudeResponse, rawUsage, data, nil)
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 		countClaudeStreamBillableTools(info, &claudeResponse)
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)

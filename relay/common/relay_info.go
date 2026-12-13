@@ -126,6 +126,7 @@ type RelayInfo struct {
 	UserQuota           int
 	RelayFormat         types.RelayFormat
 	SendResponseCount   int
+	ClaudeDiagnostics   *ClaudeDiagnostics `json:"-"`
 	// ClaudeToChatStreamState / ChatToGeminiStreamState hold per-attempt
 	// stream converters. InitChannelMeta nils them so a retry cannot resume a
 	// dirty converter (advanced tool index / finalized).
@@ -286,6 +287,10 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// Per-attempt only. Do not clear StreamStatus, conversion diagnostics,
 	// LastError, or billing accumulators — those are request-scoped.
 	info.SendResponseCount = 0
+	if info.ClaudeDiagnostics != nil && info.ClaudeDiagnostics.StopReason == "refusal" {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
+	}
+	info.ClaudeDiagnostics = nil
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil

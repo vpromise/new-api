@@ -703,6 +703,7 @@ func TestNativeClaudeChannelParameterPreservesCallerPrompt(t *testing.T) {
 				require.Equal(t, http.StatusOK, result.status, result.body)
 				require.Len(t, h.upstream.captured(), 1, result.body)
 				assert.Equal(t, int64(48), gjson.Get(h.upstream.captured()[0].Body, field).Int())
+				assert.Equal(t, int64(48), gjson.Get(result.log.Other, "admin_info.claude_diagnostics.request.max_tokens").Int())
 			} else {
 				assert.Equal(t, http.StatusInternalServerError, result.status, result.body)
 				assert.Empty(t, h.upstream.captured())
@@ -945,6 +946,207 @@ func TestNativeClaudeThinkingSuffix(t *testing.T) {
 				if tc.passthrough && tc.mapped == "" {
 					assert.Equal(t, body, req.Body)
 				}
+			}
+		})
+	}
+}
+
+func TestClaudeStopDiagnostics(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const body = `{"model":"claude-opus-4-6","max_tokens":16,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"private-prompt"}]}`
+	const refusal = `{"type":"message","model":"claude-opus-4-6","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"private-explanation"},"usage":{"input_tokens":31,"output_tokens":0}}`
+	const limited = `{"type":"message","model":"claude-opus-4-6","content":[{"type":"thinking","thinking":"private-thought","signature":"private-signature"}],"stop_reason":"max_tokens","usage":{"input_tokens":31,"output_tokens":16,"output_tokens_details":{"thinking_tokens":16}}}`
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","usage":{"input_tokens":31}}}` + "\n\n"
+	const text = "data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"private-output"}}` + "\n\n"
+	const delta = "data: " + `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":16,"output_tokens_details":{"thinking_tokens":16}}}` + "\n\n"
+	const denied = "data: " + `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"private-unknown"}},"usage":{"output_tokens":0}}` + "\n\n"
+	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = "claude-opus-4-6"
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	for _, tc := range []struct{ name, wire, outcome, category string }{
+		{"refusal", refusal, "refusal", "cyber"},
+		{"uncategorized", strings.Replace(refusal, `"cyber"`, "null", 1), "refusal", ""},
+		{"thinking", limited, "thinking_only_max_tokens", ""},
+		{"mixed", strings.Replace(limited, `"thinking_tokens":16`, `"thinking_tokens":9`, 1), "max_tokens", ""},
+		{"invalid", strings.Replace(limited, `"thinking_tokens":16`, `"thinking_tokens":17`, 1), "max_tokens", ""},
+		{"missing", strings.Replace(limited, `,"output_tokens_details":{"thinking_tokens":16}`, "", 1), "max_tokens", ""},
+		{"stream_refusal", start + denied + stop, "refusal", "other"},
+		{"stream_top_level", start + strings.Replace(denied, `"delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"private-unknown"}}`, `"delta":{"stop_reason":"refusal"},"stop_details":{"type":"refusal","category":"frontier_llm"}`, 1) + stop, "refusal", "frontier_llm"},
+		{"budget_mismatch", strings.ReplaceAll(limited, ":16", ":12"), "max_tokens", ""},
+		{"tool_output", strings.Replace(limited, `"type":"thinking"`, `"type":"tool_use"`, 1), "max_tokens", ""},
+		{"stream_thinking", start + delta + stop, "thinking_only_max_tokens", ""},
+		{"stream_visible_text", start + text + delta + stop, "max_tokens", ""},
+		{"stream_corrected", start + delta + "data: " + `{"type":"message_delta","usage":{"output_tokens_details":{"thinking_tokens":7}}}` + "\n\n" + stop, "max_tokens", ""},
+		{"estimated", strings.Replace(limited, `"output_tokens":16`, `"output_tokens":16,"billing_usage":{"estimated":true}`, 1), "max_tokens", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := strings.HasPrefix(tc.wire, "data:")
+			request := body
+			if stream {
+				request = `{"stream":true,` + body[1:]
+			}
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				_, _ = io.WriteString(w, tc.wire)
+			}
+			res := h.sendWithHeaders(t, "/v1/messages", request, headers)
+			require.Equal(t, http.StatusOK, res.status, res.body)
+			captured := h.upstream.captured()
+			require.NotEmpty(t, captured)
+			assert.Equal(t, request, captured[len(captured)-1].Body)
+			if stream {
+				for line := range strings.SplitSeq(strings.TrimSpace(tc.wire), "\n\n") {
+					assert.Contains(t, res.body, line)
+				}
+			} else {
+				assert.Equal(t, tc.wire, res.body)
+			}
+			assert.Equal(t, res.quota, res.log.Quota)
+			admin := gjson.Get(res.log.Other, "admin_info")
+			d := admin.Get("claude_diagnostics")
+			require.True(t, d.Exists())
+			assert.Equal(t, tc.outcome, d.Get("outcome").Str)
+			assert.Equal(t, int64(16), d.Get("request.max_tokens").Int())
+			assert.NotContains(t, d.Raw, "private-")
+			assert.False(t, gjson.Get(res.log.Other, "claude_diagnostics").Exists())
+			if tc.outcome == "refusal" {
+				assert.Equal(t, "claude_stop_reason=refusal", admin.Get("reject_reason").Str)
+				assert.Equal(t, "refusal", d.Get("stop_details.type").Str)
+				assert.Equal(t, tc.category, d.Get("stop_details.category").Str)
+				assert.True(t, d.Get("output_tokens").Exists())
+				assert.Zero(t, d.Get("output_tokens").Int())
+			} else {
+				assert.Equal(t, "max_tokens", d.Get("stop_reason").Str)
+				assert.False(t, d.Get("stop_details").Exists())
+				assert.False(t, admin.Get("reject_reason").Exists())
+			}
+		})
+	}
+	tokenLogs, err := model.GetLogByTokenId(h.tokenID)
+	require.NoError(t, err)
+	userLogs, _, err := model.GetUserLogs(h.userID, model.LogFilter{}, 0, 30)
+	require.NoError(t, err)
+	for _, logs := range [][]*model.Log{userLogs, tokenLogs} {
+		require.NotEmpty(t, logs)
+		for _, entry := range logs {
+			assert.NotContains(t, entry.Other, "claude_diagnostics")
+			assert.NotContains(t, entry.Other, "claude_stop_reason")
+		}
+	}
+}
+
+func TestClaudeToolContinuationDiagnostics(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	const prefix = `{"model":"claude-opus-4-6","max_tokens":200,"tools":[{"name":"private-name","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],`
+	const first = `{"role":"user","content":"private-prompt"}`
+	const tool = `{"type":"tool_use","id":"private-tool-id","name":"private-name","input":{}}`
+	const history = `"messages":[` + first + `,{"role":"assistant","content":[` + tool + `]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"private-tool-id","content":"private-result"}]}]}`
+	const choice = `"tool_choice":{"type":"tool","name":"private-name"},`
+	const issue = `{"type":"message","model":"claude-opus-4-6","content":[` + tool + `],"stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":9,"cache_creation_input_tokens":2558}}`
+	const result = `{"type":"message","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":27,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":2505}}`
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = "claude-opus-4-6"
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		if attempt == 1 {
+			_, _ = io.WriteString(w, issue)
+		} else {
+			_, _ = io.WriteString(w, result)
+		}
+	}
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	send := func(body string) gjson.Result {
+		t.Helper()
+		res := h.sendWithHeaders(t, "/v1/messages", body, headers)
+		require.Equal(t, 200, res.status, res.body)
+		d := gjson.Get(res.log.Other, "admin_info.claude_diagnostics")
+		require.True(t, d.Exists())
+		assert.NotContains(t, d.Raw, "private-")
+		return d
+	}
+	issuer := send(prefix + choice + `"messages":[` + first + `]}`)
+	assert.Equal(t, "tool", issuer.Get("request.tool_choice").Str)
+	assert.False(t, issuer.Get("tool_continuation").Exists())
+	changed := send(prefix + history)
+	assert.Equal(t, "matched", changed.Get("tool_continuation.baseline").Str)
+	assert.Equal(t, "tool", changed.Get("tool_continuation.previous_request.tool_choice").Str)
+	assert.Equal(t, "omitted", changed.Get("request.tool_choice").Str)
+	assert.JSONEq(t, `["tool_choice"]`, changed.Get("tool_continuation.changed_fields").Raw)
+	assert.Equal(t, int64(2558), changed.Get("tool_continuation.previous_cache_creation_input_tokens").Int())
+	assert.Equal(t, int64(2505), changed.Get("cache_creation_input_tokens").Int())
+	assert.Equal(t, "0", changed.Get("cache_read_input_tokens").Raw)
+	stable := send(prefix + choice + history)
+	assert.JSONEq(t, "[]", stable.Get("tool_continuation.changed_fields").Raw)
+	modified := send(strings.Replace(prefix, "1h", "5m", 1) + choice + `"thinking":{"type":"disabled"},"output_config":{"effort":"low"},` + history)
+	assert.JSONEq(t, `["thinking","effort","cache_control"]`, modified.Get("tool_continuation.changed_fields").Raw)
+	missing := send(prefix + strings.ReplaceAll(history, "private-tool-id", "private-unmatched-id"))
+	assert.Equal(t, "unavailable", missing.Get("tool_continuation.baseline").Str)
+	assert.False(t, missing.Get("tool_continuation.changed_fields").Exists())
+	other := model.Token{UserId: h.userID, Key: strings.Repeat("z", len(relayTestToken)), Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000000, Group: "default"}
+	require.NoError(t, model.DB.Create(&other).Error)
+	headers.Set("Authorization", "Bearer "+other.Key)
+	isolated := send(prefix + history)
+	assert.Equal(t, "unavailable", isolated.Get("tool_continuation.baseline").Str)
+	assert.False(t, isolated.Get("tool_continuation.previous_request").Exists())
+}
+
+func TestClaudeStreamToolDiagnostics(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	t.Setenv("CLAUDE_NATIVE_ROUTE_AFFINITY", "false")
+	const prefix = `{"model":"claude-opus-4-6","max_tokens":200,`
+	const first = `{"role":"user","content":"private-prompt"}`
+	const tool = `{"type":"tool_use","id":"private-stream-id","name":"private-name","input":{}}`
+	const history = `"messages":[` + first + `,{"role":"assistant","content":[` + tool + `]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"private-stream-id","content":"private-result"}]}]}`
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","usage":{"input_tokens":40,"cache_creation":{"ephemeral_5m_input_tokens":2450}}}}` + "\n\n" +
+		"data: " + `{"type":"content_block_start","index":0,"content_block":` + tool + `}` + "\n\n"
+	const blockStop = "data: " + `{"type":"content_block_stop","index":0}` + "\n\n"
+	const delta = "data: " + `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}` + "\n\n"
+	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
+	const result = `{"type":"message","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":27,"output_tokens":1,"cache_read_input_tokens":2450,"cache_creation_input_tokens":57}}`
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = "claude-opus-4-6"
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	for _, tc := range []struct{ name, wire, baseline string }{
+		{"interrupted", start + blockStop + delta, "unavailable"},
+		{"incomplete_block", start + delta + stop, "unavailable"},
+		{"completed", start + blockStop + delta + stop, "matched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replace := func(s string) string { return strings.ReplaceAll(s, "private-stream-id", "private-stream-"+tc.name) }
+			h.upstream.respond = func(w http.ResponseWriter, _ int, r capturedRequest) {
+				if gjson.Get(r.Body, "stream").Bool() {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, replace(tc.wire))
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, result)
+				}
+			}
+			issued := h.sendWithHeaders(t, "/v1/messages", prefix+`"stream":true,"messages":[`+first+`]}`, headers)
+			require.Equal(t, 200, issued.status, issued.body)
+			res := h.sendWithHeaders(t, "/v1/messages", replace(prefix+history), headers)
+			require.Equal(t, 200, res.status, res.body)
+			d := gjson.Get(res.log.Other, "admin_info.claude_diagnostics")
+			assert.Equal(t, tc.baseline, d.Get("tool_continuation.baseline").Str)
+			assert.NotContains(t, d.Raw, "private-")
+			if tc.baseline == "matched" {
+				assert.Equal(t, int64(2450), d.Get("tool_continuation.previous_cache_creation_input_tokens").Int())
+				assert.Equal(t, int64(2450), d.Get("cache_read_input_tokens").Int())
+				assert.Equal(t, int64(57), d.Get("cache_creation_input_tokens").Int())
 			}
 		})
 	}

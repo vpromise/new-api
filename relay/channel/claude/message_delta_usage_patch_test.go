@@ -9,10 +9,12 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -280,4 +282,28 @@ func TestClaudeJSONCacheCounters(t *testing.T) {
 		assert.Equal(t, tc.write, bill.PromptTokensDetails.CachedCreationTokens)
 		assert.LessOrEqual(t, bill.ClaudeCacheCreation1hTokens+bill.ClaudeCacheCreation5mTokens, tc.write)
 	}
+}
+
+func TestClaudeResponsesRefusalDiagnosticsResetOnRetry(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const wire = "data: " + `{"type":"message_start","message":{"id":"msg_refusal","model":"claude-opus-5","usage":{"input_tokens":20}}}` + "\n\n" +
+		"data: " + `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"general_harms","explanation":"private-explanation"}},"usage":{"output_tokens":0}}` + "\n\n" +
+		"data: " + `{"type":"message_stop"}` + "\n\n"
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, IsStream: true, DisablePing: true}
+	info.InitChannelMeta(ctx)
+	_, err := ClaudeResponsesStreamHandler(ctx, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(wire))}, info)
+	require.Nil(t, err)
+	assert.True(t, info.PerformanceBusinessRejection)
+	first := service.GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, 0, 0)
+	info.InitChannelMeta(ctx)
+	assert.Empty(t, common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason))
+	retry := service.GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, 0, 0)
+	assert.NotContains(t, retry.JSONString(), "claude_diagnostics")
+	assert.Equal(t, "general_harms", ojson.Get(first.JSONString(), "admin_info.claude_diagnostics.stop_details.category").Str)
+	assert.NotContains(t, first.JSONString(), "private-explanation")
 }

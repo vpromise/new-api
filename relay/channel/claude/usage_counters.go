@@ -16,7 +16,9 @@ func mergeClaudeStreamCounters(info *relaycommon.RelayInfo, event *dto.ClaudeRes
 	switch event.Type {
 	case "message_start":
 		if msg := event.Message; msg != nil && msg.Usage != nil {
-			mergeClaudeCounters(msg.Usage, ojson.Get(data, "message.usage"), nil)
+			raw := ojson.Get(data, "message.usage")
+			mergeClaudeCounters(msg.Usage, raw, nil)
+			return raw
 		}
 	case "message_delta":
 		if u := event.Usage; u != nil {
