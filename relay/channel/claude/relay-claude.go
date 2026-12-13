@@ -3,7 +3,6 @@ package claude
 import (
 	"cmp"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -110,6 +109,11 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if reported != nil {
 		reported.observe(&claudeResponse, data)
+		// Native deltas are cumulative. Seed the legacy positive-only formatter
+		// with the same cache snapshot used to settle interrupted streams.
+		if claudeResponse.Type == "message_delta" && claudeInfo.Usage != nil {
+			applyClaudeCacheUsage(claudeInfo.Usage, &reported.reported)
+		}
 		if reported.signatures != nil {
 			switch claudeResponse.Type {
 			case "content_block_start":
@@ -402,6 +406,13 @@ func (s *thinkingSignatureStream) observe(event *dto.ClaudeResponse) (digest [sh
 	return
 }
 
+func applyClaudeCacheUsage(dst *dto.Usage, src *dto.ClaudeUsage) {
+	dst.PromptTokensDetails.CachedTokens = src.CacheReadInputTokens
+	dst.PromptTokensDetails.CachedCreationTokens = src.GetCacheCreationTotalTokens()
+	dst.ClaudeCacheCreation5mTokens = src.GetCacheCreation5mTokens()
+	dst.ClaudeCacheCreation1hTokens = src.GetCacheCreation1hTokens()
+}
+
 // Claude usage is cumulative. Decode sparse deltas into the previous report so
 // omitted input/cache fields survive and an explicit zero replaces the old value.
 type nativeStreamUsage struct {
@@ -431,7 +442,27 @@ func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, data string) {
 		// stream uses these snapshots, require one on the stopping delta.
 		u.needsBillingSnapshot = u.needsBillingSnapshot || event.Usage.BillingUsage != nil
 		u.reported.BillingUsage = nil
-		if json.Unmarshal([]byte(raw.Raw), &u.reported) != nil || event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
+		// Decode split objects into fresh storage. A new split replaces
+		// both lifetimes, while a missing or null split leaves them alone
+		// unless the aggregate changed (including a correction to zero).
+		previous := u.reported
+		u.reported.CacheCreation = nil
+		if common.Unmarshal([]byte(raw.Raw), &u.reported) != nil {
+			return
+		}
+		hasTotal := raw.Get("cache_creation_input_tokens").Type == ojson.Number
+		switch {
+		case u.reported.CacheCreation != nil:
+			if !hasTotal {
+				u.reported.CacheCreationInputTokens = 0
+			}
+		case hasTotal && u.reported.CacheCreationInputTokens != previous.GetCacheCreationTotalTokens():
+			u.reported.ClaudeCacheCreation5mTokens = 0
+			u.reported.ClaudeCacheCreation1hTokens = 0
+		default:
+			u.reported.CacheCreation = previous.CacheCreation
+		}
+		if event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
 			return
 		}
 		if raw.Get("output_tokens").Type != ojson.Number || u.reported.OutputTokens < 0 {
@@ -525,10 +556,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		if claudeInfo.Usage.BillingUsage == nil {
 			claudeInfo.Usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(claudeResponse.Usage)
 		}
-		claudeInfo.Usage.PromptTokensDetails.CachedTokens = claudeResponse.Usage.CacheReadInputTokens
-		claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = claudeResponse.Usage.CacheCreationInputTokens
-		claudeInfo.Usage.ClaudeCacheCreation5mTokens = claudeResponse.Usage.GetCacheCreation5mTokens()
-		claudeInfo.Usage.ClaudeCacheCreation1hTokens = claudeResponse.Usage.GetCacheCreation1hTokens()
+		applyClaudeCacheUsage(claudeInfo.Usage, claudeResponse.Usage)
 		claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens = claudeResponse.Usage.GetThinkingTokens()
 	}
 	var responseData []byte

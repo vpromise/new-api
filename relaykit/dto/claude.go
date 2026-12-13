@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"strings"
 
@@ -703,15 +704,21 @@ type ClaudeCacheCreationUsage struct {
 }
 
 func (u *ClaudeUsage) GetCacheCreation5mTokens() int {
-	if u == nil || u.CacheCreation == nil {
+	if u == nil {
 		return 0
+	}
+	if u.CacheCreation == nil {
+		return u.ClaudeCacheCreation5mTokens
 	}
 	return u.CacheCreation.Ephemeral5mInputTokens
 }
 
 func (u *ClaudeUsage) GetCacheCreation1hTokens() int {
-	if u == nil || u.CacheCreation == nil {
+	if u == nil {
 		return 0
+	}
+	if u.CacheCreation == nil {
+		return u.ClaudeCacheCreation1hTokens
 	}
 	return u.CacheCreation.Ephemeral1hInputTokens
 }
@@ -729,10 +736,14 @@ func (u *ClaudeUsage) GetCacheCreationTotalTokens() int {
 	if u == nil {
 		return 0
 	}
-	if u.CacheCreationInputTokens > 0 {
+	if u.CacheCreationInputTokens != 0 {
 		return u.CacheCreationInputTokens
 	}
-	return u.GetCacheCreation5mTokens() + u.GetCacheCreation1hTokens()
+	short, long := u.GetCacheCreation5mTokens(), u.GetCacheCreation1hTokens()
+	if short < 0 || long < 0 || short > math.MaxInt-long {
+		return 0
+	}
+	return short + long
 }
 
 type ClaudeServerToolUse struct {

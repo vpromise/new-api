@@ -1,6 +1,9 @@
 package dto
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 const (
 	BillingUsageSourceClaudeMessages = "claude_messages"
@@ -256,7 +259,8 @@ func (usage *BillingUsage) CanonicalUsage() (*Usage, bool) {
 	if HasClaudeUsageTokens(usage.ClaudeUsage) &&
 		(strings.EqualFold(source, BillingUsageSourceClaudeMessages) ||
 			strings.EqualFold(semantic, BillingUsageSemanticAnthropic)) {
-		return usage.canonicalClaudeUsage(), true
+		canonical := usage.canonicalClaudeUsage()
+		return canonical, canonical != nil
 	}
 	if HasGeminiUsageMetadataTokens(usage.GeminiUsageMetadata) &&
 		(strings.EqualFold(source, BillingUsageSourceGeminiChat) ||
@@ -304,23 +308,22 @@ func (usage *BillingUsage) canonicalOpenAIUsage() *Usage {
 
 func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 	claudeUsage := usage.ClaudeUsage
-	// Flat legacy fields are a fallback only when this snapshot never carried
-	// a CacheCreation sub-object. Presence (non-nil), not zero vs non-zero,
-	// is the discriminator — a later sub-object that zeros 1h must win.
-	var cacheCreation5m, cacheCreation1h int
-	if claudeUsage.CacheCreation != nil {
-		cacheCreation5m = claudeUsage.GetCacheCreation5mTokens()
-		cacheCreation1h = claudeUsage.GetCacheCreation1hTokens()
-	} else {
-		cacheCreation5m = claudeUsage.ClaudeCacheCreation5mTokens
-		cacheCreation1h = claudeUsage.ClaudeCacheCreation1hTokens
+	// Keep the provider snapshot untouched. Some relays only supply the
+	// lifetime breakdown, which must contribute to total input exactly once.
+	cacheCreation5m, cacheCreation1h := claudeUsage.GetCacheCreation5mTokens(), claudeUsage.GetCacheCreation1hTokens()
+	writes := claudeUsage.GetCacheCreationTotalTokens()
+	input, output, reads := claudeUsage.InputTokens, claudeUsage.OutputTokens, claudeUsage.CacheReadInputTokens
+	if min(input, output, reads, writes, cacheCreation5m, cacheCreation1h) < 0 ||
+		cacheCreation5m > math.MaxInt-cacheCreation1h || input > math.MaxInt-output ||
+		input > math.MaxInt-reads || writes > math.MaxInt-input-reads {
+		return nil
 	}
 
 	canonical := &Usage{
 		PromptTokens:                claudeUsage.InputTokens,
 		CompletionTokens:            claudeUsage.OutputTokens,
 		TotalTokens:                 claudeUsage.InputTokens + claudeUsage.OutputTokens,
-		InputTokens:                 claudeUsage.InputTokens + claudeUsage.CacheReadInputTokens + claudeUsage.CacheCreationInputTokens,
+		InputTokens:                 input + reads + writes,
 		OutputTokens:                claudeUsage.OutputTokens,
 		UsageSemantic:               BillingUsageSemanticAnthropic,
 		UsageSource:                 BillingUsageSourceClaudeMessages,
@@ -330,7 +333,7 @@ func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 	}
 	canonical.CompletionTokenDetails.ReasoningTokens = claudeUsage.GetThinkingTokens()
 	canonical.PromptTokensDetails.CachedTokens = claudeUsage.CacheReadInputTokens
-	canonical.PromptTokensDetails.CachedCreationTokens = claudeUsage.CacheCreationInputTokens
+	canonical.PromptTokensDetails.CachedCreationTokens = writes
 	return canonical
 }
 

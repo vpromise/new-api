@@ -3,6 +3,7 @@ package claude
 import (
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -164,4 +165,50 @@ func TestBuildMessageDeltaPatchUsage(t *testing.T) {
 		require.EqualValues(t, 50, usage.CacheCreation.Ephemeral5mInputTokens)
 		require.EqualValues(t, 0, usage.CacheCreation.Ephemeral1hInputTokens)
 	})
+}
+
+func TestNativeClaudeStreamCacheCorrections(t *testing.T) {
+	const first = `{"type":"message_start","message":{"model":"claude-opus-5","usage":{"input_tokens":2,"cache_read_input_tokens":1397,"cache_creation_input_tokens":156,"cache_creation":{"ephemeral_5m_input_tokens":120,"ephemeral_1h_input_tokens":36}}}}`
+	for _, start := range []string{first, strings.Replace(first, `"cache_creation_input_tokens":156,`, "", 1)} {
+		for _, tc := range []struct {
+			name, fields             string
+			read, write, short, long int
+		}{
+			{"omitted", "", 1397, 156, 120, 36},
+			{"repeated aggregate", `,"cache_creation_input_tokens":156`, 1397, 156, 120, 36},
+			{"null split", `,"cache_creation":null`, 1397, 156, 120, 36},
+			{"explicit zero", `,"cache_read_input_tokens":0,"cache_creation_input_tokens":0`, 0, 0, 0, 0},
+			{"split correction", `,"cache_creation":{"ephemeral_5m_input_tokens":156,"ephemeral_1h_input_tokens":0}`, 1397, 156, 156, 0},
+			{"split only update", `,"cache_creation":{"ephemeral_1h_input_tokens":80}`, 1397, 80, 0, 80},
+			{"split replacement", `,"cache_creation_input_tokens":90,"cache_creation":{"ephemeral_5m_input_tokens":90}`, 1397, 90, 90, 0},
+			{"write becomes read", `,"cache_creation_input_tokens":0,"cache_read_input_tokens":1553`, 1553, 0, 0, 0},
+		} {
+			name := tc.name
+			if start != first {
+				name += " with split-only start"
+			}
+			t.Run(name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(rec)
+				ctx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+				info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic}}
+				state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+				var measured nativeStreamUsage
+				delta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12` + tc.fields + `}}`
+				for _, event := range []string{start, delta, `{"type":"message_stop"}`} {
+					require.Nil(t, handleStreamResponseData(ctx, info, state, event, &measured))
+					require.Contains(t, rec.Body.String(), "data: "+event+"\n")
+				}
+				HandleStreamFinalResponse(ctx, info, state)
+				bill, ok := state.Usage.BillingUsage.CanonicalUsage()
+				require.True(t, ok)
+				for label, u := range map[string]*dto.Usage{"complete": state.Usage, "settlement": bill, "interrupted after stop delta": measured.confirmed} {
+					require.NotNil(t, u)
+					got := [4]int{u.PromptTokensDetails.CachedTokens, u.PromptTokensDetails.CachedCreationTokens, u.ClaudeCacheCreation5mTokens, u.ClaudeCacheCreation1hTokens}
+					want := [4]int{tc.read, tc.write, tc.short, tc.long}
+					assert.Equal(t, want, got, label)
+				}
+			})
+		}
+	}
 }

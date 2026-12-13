@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"math"
 	"testing"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -35,6 +36,42 @@ func TestNewClaudeMessagesBillingUsageRequiresTokenContent(t *testing.T) {
 		CacheCreation: &ClaudeCacheCreationUsage{Ephemeral5mInputTokens: 4},
 	})
 	require.NotNil(t, cacheOnly)
+	canonical, ok := cacheOnly.CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 4, canonical.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 4, canonical.InputTokens)
+	assert.Zero(t, canonical.PromptTokens)
+	assert.Zero(t, cacheOnly.ClaudeUsage.CacheCreationInputTokens, "preserve the reported snapshot")
+}
+
+func TestClaudeCacheBillingUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		usage ClaudeUsage
+		want  int
+	}{
+		{"legacy lifetimes", ClaudeUsage{InputTokens: 2, CacheReadInputTokens: 1397, ClaudeCacheCreation5mTokens: 120, ClaudeCacheCreation1hTokens: 36}, 156},
+		{"aggregate with partial breakdown", ClaudeUsage{InputTokens: 2, CacheReadInputTokens: 1397, CacheCreationInputTokens: 156, CacheCreation: &ClaudeCacheCreationUsage{Ephemeral5mInputTokens: 120}}, 156},
+		{"zeroed split overrides legacy", ClaudeUsage{InputTokens: 2, CacheReadInputTokens: 1397, ClaudeCacheCreation1hTokens: 36, CacheCreation: &ClaudeCacheCreationUsage{}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canonical, ok := NewClaudeMessagesBillingUsage(&tc.usage).CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.want, canonical.PromptTokensDetails.CachedCreationTokens)
+			assert.Equal(t, 1399+tc.want, canonical.InputTokens)
+			assert.Equal(t, 2, canonical.PromptTokens)
+		})
+	}
+	for _, bad := range []ClaudeUsage{
+		{InputTokens: 1, CacheReadInputTokens: math.MaxInt},
+		{InputTokens: 1, CacheCreationInputTokens: math.MaxInt},
+		{CacheCreation: &ClaudeCacheCreationUsage{Ephemeral5mInputTokens: math.MaxInt, Ephemeral1hInputTokens: 1}},
+		{InputTokens: 2, CacheReadInputTokens: -1},
+	} {
+		canonical, ok := NewClaudeMessagesBillingUsage(&bad).CanonicalUsage()
+		assert.False(t, ok)
+		assert.Nil(t, canonical)
+	}
 }
 
 func TestNewOpenAIChatBillingUsageRequiresTokenContent(t *testing.T) {
