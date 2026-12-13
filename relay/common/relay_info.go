@@ -126,6 +126,7 @@ type RelayInfo struct {
 	UserQuota           int
 	RelayFormat         types.RelayFormat
 	SendResponseCount   int
+	ClaudeRefusal       ClaudeRefusalState `json:"-"`
 	ClaudeDiagnostics   *ClaudeDiagnostics `json:"-"`
 	// ClaudeToChatStreamState / ChatToGeminiStreamState hold per-attempt
 	// stream converters. InitChannelMeta nils them so a retry cannot resume a
@@ -291,6 +292,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 	}
 	info.ClaudeDiagnostics = nil
+	info.ClaudeRefusal = refusalInitial
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil

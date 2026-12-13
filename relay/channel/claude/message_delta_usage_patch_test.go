@@ -288,7 +288,7 @@ func TestClaudeResponsesRefusalDiagnosticsResetOnRetry(t *testing.T) {
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
-	const wire = "data: " + `{"type":"message_start","message":{"id":"msg_refusal","model":"claude-opus-5","usage":{"input_tokens":20}}}` + "\n\n" +
+	const wire = "data: " + `{"type":"message_start","message":{"id":"msg_refusal","model":"claude-opus-5","content":[],"usage":{"input_tokens":20}}}` + "\n\n" +
 		"data: " + `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"general_harms","explanation":"private-explanation"}},"usage":{"output_tokens":0}}` + "\n\n" +
 		"data: " + `{"type":"message_stop"}` + "\n\n"
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -299,8 +299,10 @@ func TestClaudeResponsesRefusalDiagnosticsResetOnRetry(t *testing.T) {
 	_, err := ClaudeResponsesStreamHandler(ctx, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(wire))}, info)
 	require.Nil(t, err)
 	assert.True(t, info.PerformanceBusinessRejection)
+	assert.True(t, info.ClaudeRefusal.ConfirmedBeforeOutput())
 	first := service.GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, 0, 0)
 	info.InitChannelMeta(ctx)
+	assert.False(t, info.ClaudeRefusal.ConfirmedBeforeOutput())
 	assert.Empty(t, common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason))
 	retry := service.GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, 0, 0)
 	assert.NotContains(t, retry.JSONString(), "claude_diagnostics")

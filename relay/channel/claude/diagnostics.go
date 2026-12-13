@@ -51,13 +51,13 @@ func observeClaudeResponse(c *gin.Context, info *relaycommon.RelayInfo, event *d
 	if event.Delta != nil && event.Delta.StopReason != nil && *event.Delta.StopReason != "" && !strings.EqualFold(reason, "refusal") {
 		reason = *event.Delta.StopReason
 	}
+	var details ojson.Result
 	if strings.EqualFold(reason, "refusal") {
 		info.PerformanceBusinessRejection = true
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "claude_stop_reason=refusal")
 		}
 		d.StopReason, d.Outcome = "refusal", "refusal"
-		var details ojson.Result
 		if body != nil {
 			details = ojson.GetBytesNoCopy(body, "stop_details")
 		} else {
@@ -75,6 +75,17 @@ func observeClaudeResponse(c *gin.Context, info *relaycommon.RelayInfo, event *d
 	} else if reason != "" && d.StopReason != "refusal" {
 		d.StopReason = relaycommon.ClaudeEnum(reason, "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "model_context_window_exceeded")
 		d.Outcome = d.StopReason
+	}
+	if info.GetChannelType() == constant.ChannelTypeAnthropic {
+		// Log the preferred detail as usual, but do not grant an exemption
+		// when two upstream refusal descriptions disagree.
+		if body == nil && details.IsObject() {
+			if top := ojson.Get(frame, "stop_details"); top.IsObject() &&
+				(top.Get("category").Raw != details.Get("category").Raw || top.Get("type").Str != details.Get("type").Str) {
+				details = ojson.Result{}
+			}
+		}
+		info.ClaudeRefusal.Observe(event, rawUsage, details, body == nil)
 	}
 	u := event.Usage
 	if event.Type == "message_start" && event.Message != nil {

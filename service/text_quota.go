@@ -397,6 +397,28 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+// Apply the exemption only to independently confirmed Anthropic token
+// usage. Preserve explicit request prices, tool costs and pricing fallbacks.
+func waiveClaudeRefusal(info *relaycommon.RelayInfo, usage *dto.Usage, summary *textQuotaSummary, tiered *billingexpr.TieredResult) bool {
+	if !info.ClaudeRefusal.ConfirmedBeforeOutput() || info.GetChannelType() != constant.ChannelTypeAnthropic ||
+		info.GetFinalRequestRelayFormat() != types.RelayFormatClaude || !summary.IsClaudeUsageSemantic ||
+		summary.FixedPriceBilling || info.PriceData.UsePrice || len(summary.ToolSurchargeItems) > 0 ||
+		info.QuotaClamp != nil || (info.TieredBillingSnapshot != nil && tiered == nil) {
+		return false
+	}
+	if usage == nil || usage.BillingUsage == nil || usage.BillingUsage.Estimated ||
+		usage.UsageSource != dto.BillingUsageSourceClaudeMessages || usage.CompletionTokens != 0 || usage.OutputTokens != 0 {
+		return false
+	}
+	if info.IsStream {
+		status := info.StreamStatus.OutcomeSnapshot()
+		if status.Response != relaycommon.ResponseOutcomeCompleted || status.HasErrors || !info.StreamStatus.IsNormalEnd() {
+			return false
+		}
+	}
+	return true
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
@@ -455,6 +477,13 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
+	// Settle once against zero to release any reservation. Usage, request
+	// counts and the original pricing trace remain available for audit.
+	waivedQuota := 0
+	if summary.Quota > 0 && waiveClaudeRefusal(relayInfo, billingUsage, &summary, tieredResult) &&
+		!common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) {
+		waivedQuota, summary.Quota = summary.Quota, 0
+	}
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
@@ -491,6 +520,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	if waivedQuota > 0 {
+		other.SetAdmin("claude_refusal_waived_quota", waivedQuota)
+	}
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}

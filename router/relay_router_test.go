@@ -1039,6 +1039,7 @@ func TestClaudeStopDiagnostics(t *testing.T) {
 		for _, entry := range logs {
 			assert.NotContains(t, entry.Other, "claude_diagnostics")
 			assert.NotContains(t, entry.Other, "claude_stop_reason")
+			assert.NotContains(t, entry.Other, "claude_refusal_waived_quota")
 		}
 	}
 }
@@ -1147,6 +1148,124 @@ func TestClaudeStreamToolDiagnostics(t *testing.T) {
 				assert.Equal(t, int64(2450), d.Get("tool_continuation.previous_cache_creation_input_tokens").Int())
 				assert.Equal(t, int64(2450), d.Get("cache_read_input_tokens").Int())
 				assert.Equal(t, int64(57), d.Get("cache_creation_input_tokens").Int())
+			}
+		})
+	}
+}
+
+func TestClaudeRefusalSettlement(t *testing.T) {
+	for _, native := range []string{"false", "true"} {
+		t.Run("native="+native, func(t *testing.T) {
+			t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", native)
+			runClaudeRefusalSettlement(t)
+		})
+	}
+}
+
+func runClaudeRefusalSettlement(t *testing.T) {
+	t.Helper()
+	settings := operation_setting.GetQuotaSetting()
+	trust := settings.TrustQuotaUSD
+	settings.TrustQuotaUSD = 0
+	t.Cleanup(func() { settings.TrustQuotaUSD = trust })
+	const detail = `"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}`
+	const usage = `"input_tokens":77,"cache_creation_input_tokens":68,"cache_read_input_tokens":25,"output_tokens":0`
+	const refusal = `{"type":"message","model":"claude-opus-4-6","content":[],` + detail + `,"usage":{` + usage + `}}`
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","content":[],"usage":{` + usage + `}}}` + "\n\n"
+	const delta = "data: " + `{"type":"message_delta","delta":{` + detail + `},"usage":{"output_tokens":0}}` + "\n\n"
+	const stop = "data: " + `{"type":"message_stop"}` + "\n\n"
+	const block = "data: " + `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}` + "\n\n"
+	const text = "data: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}` + "\n\n"
+	const ping = "data: " + `{"type":"ping"}` + "\n\n"
+	category := func(value string) string { return strings.Replace(refusal, `"cyber"`, value, 1) }
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = "claude-opus-4-6"
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	for _, tc := range []struct {
+		name, wire string
+		waive      bool
+	}{
+		{"before_output", refusal, true},
+		{"null_category", category("null"), true},
+		{"cryptanalysis", category(`"cryptanalysis"`), true},
+		{"general_harms", category(`"general_harms"`), true},
+		{"billable_bio", category(`"bio"`), false},
+		{"billable_frontier", category(`"frontier_llm"`), false},
+		{"billable_reasoning", category(`"reasoning_extraction"`), false},
+		{"unknown_category", category(`"unknown"`), false},
+		{"missing_category", strings.Replace(refusal, `,"category":"cyber"`, "", 1), false},
+		{"missing_details", strings.Replace(refusal, detail, `"stop_reason":"refusal"`, 1), false},
+		{"missing_content", strings.Replace(refusal, `"content":[],`, "", 1), false},
+		{"thinking_block", strings.Replace(refusal, "[]", `[{"type":"redacted_thinking","data":"opaque"}]`, 1), false},
+		{"positive_output", strings.Replace(refusal, `"output_tokens":0`, `"output_tokens":1`, 1), false},
+		{"missing_output", strings.Replace(refusal, `,"output_tokens":0`, "", 1), false},
+		{"estimated", strings.Replace(refusal, usage, usage+`,"billing_usage":{"estimated":true}`, 1), false},
+		{"thinking_counter", strings.Replace(refusal, usage, usage+`,"output_tokens_details":{"thinking_tokens":2}`, 1), false},
+		{"provider_thinking_disagreement", strings.Replace(refusal, usage, usage+`,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":77,"output_tokens":0,"output_tokens_details":{"thinking_tokens":2}}}`, 1), false},
+		{"provider_mixed_sources", strings.Replace(refusal, usage, usage+`,"billing_usage":{"source":"claude_messages","claude_usage":{`+usage+`},"openai_usage":{"completion_tokens":4}}`, 1), false},
+		{"provider_missing_final_count", strings.Replace(refusal, usage, usage+`,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":77}}`, 1), false},
+		{"server_tool", strings.Replace(refusal, usage, usage+`,"server_tool_use":{"web_search_requests":1}`, 1), false},
+		{"no_iterations", strings.Replace(refusal, usage, usage+`,"iterations":null`, 1), true},
+		{"empty_iterations", strings.Replace(refusal, usage, usage+`,"iterations":[]`, 1), true},
+		{"confirmed_provider", strings.Replace(refusal, usage, usage+`,"billing_usage":{"source":"claude_messages","claude_usage":{`+usage+`}}`, 1), true},
+		{"fallback", strings.Replace(refusal, usage, usage+`,"iterations":[{"type":"fallback_message","output_tokens":3}]`, 1), false},
+		{"provider_disagreement", strings.Replace(refusal, usage, usage+`,"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":77,"output_tokens":4}}`, 1), false},
+		{"ordinary_stop", strings.Replace(refusal, `"stop_reason":"refusal"`, `"stop_reason":"end_turn"`, 1), false},
+		{"stream", start + ping + delta + stop, true},
+		{"stream_incomplete", start + delta, false},
+		{"stream_mixed_categories", start + strings.Replace(delta, `"usage"`, `"stop_details":{"type":"refusal","category":"bio"},"usage"`, 1) + stop, false},
+		{"stream_start_with_content", strings.Replace(start, "[]", `[{"type":"text","text":"partial"}]`, 1) + delta + stop, false},
+		{"stream_start_with_output", strings.Replace(start, `"output_tokens":0`, `"output_tokens":3`, 1) + delta + stop, false},
+		{"stream_start_with_extra_usage", strings.Replace(start, `"message":`, `"usage":{"output_tokens":3},"message":`, 1) + delta + stop, false},
+		{"stream_delta_with_usage", start + strings.Replace(delta, detail, detail+`,"usage":{"output_tokens":4}`, 1) + stop, false},
+		{"stream_start_with_thinking", strings.Replace(start, `"content":[]`, `"content":[],"thinking":"partial"`, 1) + delta + stop, false},
+		{"stream_delta_with_signature", start + strings.Replace(delta, detail, detail+`,"signature":"opaque"`, 1) + stop, false},
+		{"stream_delta_with_content", start + strings.Replace(delta, detail, detail+`,"content":[{"type":"text","text":"partial"}]`, 1) + stop, false},
+		{"stream_thinking", start + block + delta + stop, false},
+		{"stream_text", start + text + delta + stop, false},
+		{"stream_no_final_counter", start + strings.Replace(delta, `"output_tokens":0`, `"input_tokens":77`, 1) + stop, false},
+		{"stream_restart", start + block + start + delta + stop, false},
+		{"stream_conflicting_delta", start + delta + "data: " + `{"type":"message_delta","usage":{"output_tokens":3}}` + "\n\n" + stop, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := strings.HasPrefix(tc.wire, "data:")
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				_, _ = io.WriteString(w, tc.wire)
+			}
+			var before, after model.User
+			require.NoError(t, model.DB.First(&before, h.userID).Error)
+			result := h.sendWithHeaders(t, "/v1/messages", fmt.Sprintf(`{"model":"claude-opus-4-6","max_tokens":256,"stream":%t,"messages":[{"role":"user","content":"fixture"}]}`, stream), headers)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			require.Positive(t, result.log.Id)
+			require.NoError(t, model.DB.First(&after, h.userID).Error)
+			assert.Equal(t, before.Quota-after.Quota, result.quota)
+			assert.Equal(t, after.UsedQuota-before.UsedQuota, result.quota)
+			assert.Equal(t, before.RequestCount+1, after.RequestCount)
+			assert.Equal(t, result.quota, result.log.Quota)
+			waiver := gjson.Get(result.log.Other, "admin_info.claude_refusal_waived_quota")
+			if tc.waive {
+				assert.Zero(t, result.quota)
+				assert.Positive(t, waiver.Int())
+				assert.Equal(t, 77, result.log.PromptTokens)
+				assert.Equal(t, int64(68), gjson.Get(result.log.Other, "cache_creation_tokens").Int())
+				assert.Equal(t, int64(25), gjson.Get(result.log.Other, "cache_tokens").Int())
+				if stream {
+					assert.Contains(t, result.body, detail)
+				}
+			} else {
+				assert.Positive(t, result.quota)
+				assert.False(t, waiver.Exists())
+			}
+			if !stream {
+				assert.Equal(t, tc.wire, result.body)
 			}
 		})
 	}

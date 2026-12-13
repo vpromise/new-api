@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
@@ -99,6 +100,9 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	const mixed = `len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2)`
 	const flat = `tier("request", fixed(0.01))`
 	const startingQuota = 2_000_000
+	const claudeTokens = `tier("standard", p * 2 + c * 10 + cc * 3 + cr * 0.2)`
+	claude := &dto.ClaudeUsage{InputTokens: 100, CacheReadInputTokens: 50, CacheCreationInputTokens: 100}
+	refused := &dto.Usage{BillingUsage: dto.NewClaudeMessagesBillingUsage(claude)}
 	const imageExpression = `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`
 	imageUsage := &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, TotalTokens: 1100,
 		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 300, ImageTokens: 600, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: common.GetPointer(200)}}}
@@ -110,6 +114,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
 		realtime, reserveInsufficient             bool
+		refusal, subscription                     bool
 		wallet, outboundImages, retryReservation  int
 		groupRatio                                float64
 		want                                      int
@@ -142,6 +147,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "image override cannot exceed remaining wallet", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 1, outboundImages: 4, wallet: 40000, reserveInsufficient: true, refund: true},
 		{name: "task retry holds a pricier channel and refunds all of it", expression: flat, retryReservation: 40000, refund: true},
 		{name: "task retry cannot exceed remaining wallet", expression: flat, retryReservation: 40000, wallet: 20000, reserveInsufficient: true, refund: true},
+		{name: "confirmed pre-output refusal releases reservation", expression: claudeTokens, estimate: 500, refusal: true, usage: refused, unit: billingexpr.BillingUnitToken},
+		{name: "pre-output refusal releases subscription reservation", expression: claudeTokens, estimate: 500, refusal: true, subscription: true, usage: refused, unit: billingexpr.BillingUnitToken},
+		{name: "refusal preserves explicit per-request fee", expression: flat, estimate: 500, refusal: true, usage: refused, unit: billingexpr.BillingUnitRequest, want: 5000},
+		{name: "separately billed tool remains chargeable", expression: claudeTokens, estimate: 500, refusal: true, usage: refused, tool: true, unit: billingexpr.BillingUnitToken, want: 2255},
+		{name: "refusal does not erase fallback reservation", expression: `len == 250 ? tier("error", param("missing") * p) : tier("token", p * 2)`, estimate: 500, refusal: true, usage: refused, unit: billingexpr.BillingUnitToken, want: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quota := startingQuota
@@ -181,9 +191,34 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			info.SetEstimatePromptTokens(tc.estimate)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			if tc.refusal {
+				ctx.Request.URL.Path = "/v1/messages"
+				info.RelayFormat = types.RelayFormatClaude
+				info.ChannelType = constant.ChannelTypeAnthropic
+				info.ClaudeRefusal.Observe(
+					&dto.ClaudeResponse{Type: "message", Content: []dto.ClaudeMediaMessage{}, StopReason: "refusal", Usage: claude},
+					ojson.Parse(`{"input_tokens":100,"output_tokens":0,"cache_creation_input_tokens":100,"cache_read_input_tokens":50}`),
+					ojson.Parse(`{"type":"refusal","category":"cyber"}`), false,
+				)
+			}
 			if tc.expression == imageExpression {
 				ctx.Request.URL.Path = "/v1/images/generations"
 				info.RelayMode = relayconstant.RelayModeImagesGenerations
+			}
+			var sub model.UserSubscription
+			if tc.subscription {
+				require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+				plan := model.SubscriptionPlan{Title: "refusal billing test"}
+				require.NoError(t, db.Create(&plan).Error)
+				sub = model.UserSubscription{PlanId: plan.Id, UserId: user.Id, Status: "active", AmountTotal: startingQuota, AmountUsed: 75, EndTime: time.Now().Add(time.Hour).Unix()}
+				require.NoError(t, db.Create(&sub).Error)
+				info.RequestId = fmt.Sprintf("refusal-%d-%d", user.Id, sub.Id)
+				info.UserSetting.BillingPreference = "subscription_only"
+				t.Cleanup(func() {
+					require.NoError(t, db.Where("request_id = ?", info.RequestId).Delete(&model.SubscriptionPreConsumeRecord{}).Error)
+					require.NoError(t, db.Delete(&sub).Error)
+					require.NoError(t, db.Delete(&plan).Error)
+				})
 			}
 			apiErr := PreConsumeBilling(ctx, reservation, info)
 			if tc.insufficient {
@@ -193,7 +228,13 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 				require.Nil(t, apiErr)
 				held, err := model.GetUserQuota(user.Id, true)
 				require.NoError(t, err)
-				assert.Equal(t, quota-reservation, held)
+				if tc.subscription {
+					assert.Equal(t, quota, held)
+					require.NoError(t, db.First(&sub, sub.Id).Error)
+					assert.Equal(t, 75+int64(reservation), sub.AmountUsed)
+				} else {
+					assert.Equal(t, quota-reservation, held)
+				}
 				if tc.outboundImages > 0 {
 					reserveErr := PrepareImageBillingForRequest(ctx, info, tc.outboundImages)
 					if tc.reserveInsufficient {
@@ -258,6 +299,20 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
+					if tc.refusal {
+						assert.Equal(t, 100, log.PromptTokens)
+						assert.Equal(t, float64(100), other["cache_creation_tokens"])
+						assert.Equal(t, float64(50), other["cache_tokens"])
+						assert.NotContains(t, other, "claude_refusal_waived_quota")
+						waived := ojson.Get(log.Other, "admin_info.claude_refusal_waived_quota")
+						if tc.want == 0 {
+							assert.Equal(t, int64(255), waived.Int())
+						} else {
+							assert.False(t, waived.Exists())
+						}
+						require.NoError(t, db.First(&channel, channel.Id).Error)
+						assert.EqualValues(t, tc.want, channel.UsedQuota)
+					}
 					if tc.requestedImages > 0 {
 						count := tc.actualImages
 						if count == 0 {
@@ -299,6 +354,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			}
 			require.NoError(t, db.First(&user, user.Id).Error)
 			require.NoError(t, db.First(&token, token.Id).Error)
+			if tc.subscription {
+				require.NoError(t, db.First(&sub, sub.Id).Error)
+				assert.EqualValues(t, 75, sub.AmountUsed)
+				assert.Equal(t, -int64(reservation), info.SubscriptionPostDelta)
+			}
 			assert.Equal(t, quota-tc.want, user.Quota)
 			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
 			assert.Equal(t, tc.want, user.UsedQuota)
