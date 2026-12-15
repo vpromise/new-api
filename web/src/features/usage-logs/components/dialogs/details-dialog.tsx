@@ -907,6 +907,16 @@ export function DetailsDialog(props: DetailsDialogProps) {
             variant='danger'
           >
             <p className='text-xs wrap-break-word'>{adminInfo.reject_reason}</p>
+            <DetailRow
+              label={t('Category')}
+              value={
+                adminInfo.claude_diagnostics?.stop_details?.category ||
+                t('Unknown')
+              }
+            />
+            {Boolean(adminInfo.claude_refusal_waived_quota) && (
+              <DetailRow label={t('Fee waived')} value={t('Yes')} />
+            )}
           </DetailSection>
         )}
 

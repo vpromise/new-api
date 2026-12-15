@@ -103,6 +103,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			c.Set("relay_failed", true)
+			switch code := string(newAPIError.GetErrorCode()); code {
+			case "content_policy_violation", "content_filter":
+				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "content_policy_violation")
+			case "invalid_request_error", "rate_limit_error", "overloaded_error", "permission_error", "authentication_error", "api_error", "invalid_request", "do_request_failed":
+				c.Set("evidence_error", code)
+			}
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			if relayFormat == types.RelayFormatClaude && !c.Writer.Written() {

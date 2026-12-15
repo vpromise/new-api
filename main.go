@@ -190,6 +190,9 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
+	if common.IsMasterNode && service.Evidence != nil {
+		model.StartEvidenceCleanup()
+	}
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
@@ -334,6 +337,9 @@ func InitResources() error {
 
 	service.InitHttpClient()
 
+	if err = service.InitEvidence(); err != nil {
+		return err
+	}
 	// Initialize SQL Database
 	err = model.InitDB()
 	if err != nil {

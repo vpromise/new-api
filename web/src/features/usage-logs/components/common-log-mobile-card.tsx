@@ -124,6 +124,7 @@ export function CommonLogMobileCard<TData>(props: {
       : undefined
   const metadata: FieldName[] = ['user', 'channel', 'token', 'group']
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
+  const riskCell = props.cells.get('risk')
   const costCell = props.cells.get('quota')
   const contentCell = props.cells.get('content')
   const channelCell = props.cells.get('channel')
@@ -155,6 +156,8 @@ export function CommonLogMobileCard<TData>(props: {
             />
           </div>
         )}
+        {riskCell &&
+          flexRender(riskCell.column.columnDef.cell, riskCell.getContext())}
         {fields.cost.visible && costCell && (
           <div className='ml-auto max-w-full min-w-0 self-center [overflow-wrap:anywhere] [&_.inline-flex]:h-auto [&_.inline-flex]:min-h-6 [&_.inline-flex]:max-w-full [&_.inline-flex]:flex-wrap'>
             {flexRender(costCell.column.columnDef.cell, costCell.getContext())}

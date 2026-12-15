@@ -2,6 +2,12 @@ package router
 
 import (
 	"fmt"
+	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/glebarez/sqlite"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1268,5 +1274,175 @@ func runClaudeRefusalSettlement(t *testing.T) {
 				assert.Equal(t, tc.wire, result.body)
 			}
 		})
+	}
+}
+
+func TestEvidenceCapture(t *testing.T) {
+	h := newRelayHarness(t)
+	codec, err := service.NewEvidenceCodec([]byte(strings.Repeat("x", 32)))
+	require.NoError(t, err)
+	previous := service.Evidence
+	service.Evidence = codec
+	t.Cleanup(func() { service.Evidence = previous })
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestEvidence{}))
+	ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+	ch.Models = "claude-opus-4-6"
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	headers := http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}}
+	const body = `{"model":"claude-opus-4-6","max_tokens":16,"messages":[{"role":"user","content":"private-prompt"}]}`
+	for _, tc := range []struct {
+		category, result string
+		output           int
+		prewarm          bool
+	}{
+		{"cyber", "refusal", 0, false}, {"cyber", "refusal", 4, false}, {"cyber", "review", 0, false}, {"reasoning_extraction", "review", 0, false}, {"", "zero", 0, false}, {"", "normal", 0, true}, {"", "normal", 4, false},
+	} {
+		h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			w.Header().Set("X-CodexProxy-Request-Id", "trace-123")
+			w.Header().Set("Content-Type", "application/json")
+			reason := "refusal"
+			if tc.category == "" {
+				reason = "end_turn"
+			}
+			_, _ = fmt.Fprintf(w, `{"type":"message","model":"claude-opus-4-6","content":[],"stop_reason":"%s","stop_details":{"type":"refusal","category":"%s"},"usage":{"input_tokens":31,"output_tokens":%d}}`, reason, tc.category, tc.output)
+		}
+		payload := body
+		if tc.prewarm {
+			payload = strings.Replace(body, ":16", ":0", 1)
+		}
+		res := h.sendWithHeaders(t, "/v1/messages", payload, headers)
+		require.Equal(t, 200, res.status, res.body)
+		h.waitIdle(t)
+		var e model.RequestEvidence
+		require.NoError(t, model.DB.Where("request_id = ?", res.log.RequestId).First(&e).Error)
+		assert.Equal(t, tc.result, e.Result)
+		assert.Equal(t, "trace-123", res.log.UpstreamRequestId)
+		assert.Empty(t, res.header.Get("X-CodexProxy-Request-Id"))
+		assert.NotContains(t, e.Sealed, "private-")
+		detail, err := codec.Open(e)
+		require.NoError(t, err)
+		assert.Equal(t, tc.category, detail.Category)
+		assert.Len(t, detail.BodyMAC, 64)
+		require.Len(t, detail.Attempts, 1)
+		assert.Equal(t, "trace-123", detail.Attempts[0].ID)
+		assert.Equal(t, tc.prewarm, detail.Prewarm)
+		e.RequestID = "tampered"
+		_, err = codec.Open(e)
+		assert.Error(t, err)
+	}
+	bad := h.sendWithHeaders(t, "/v1/messages", `{"model":"claude-opus-4-6","messages":[]}`, headers)
+	require.GreaterOrEqual(t, bad.status, 400)
+	h.waitIdle(t)
+	failures, err := model.ListEvidence("failure", "", h.tokenID, 0, common.RoleRootUser)
+	require.NoError(t, err)
+	require.Len(t, failures, 1)
+	assert.Nil(t, failures[0].Output)
+	assert.Empty(t, failures[0].Sealed)
+	var count int64
+	require.NoError(t, model.VisibleEvidence(common.RoleCommonUser).Count(&count).Error)
+	assert.Zero(t, count)
+	require.NoError(t, model.VisibleEvidence(common.RoleAdminUser).Count(&count).Error)
+	assert.Equal(t, int64(8), count)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", h.userID).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.VisibleEvidence(common.RoleAdminUser).Count(&count).Error)
+	assert.Zero(t, count)
+	require.NoError(t, model.DB.AutoMigrate(&model.AuditLog{}))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/log/evidence/", nil)
+	c.Set("role", common.RoleRootUser)
+	c.Set("id", h.userID)
+	c.Params = gin.Params{{Key: "id", Value: "1"}}
+	controller.EvidenceDetail(c)
+	require.Equal(t, 200, w.Code)
+	assert.Equal(t, "cyber", gjson.Get(w.Body.String(), "data.category").Str)
+	var audit model.AuditLog
+	require.NoError(t, model.DB.Where("action = ?", "request_evidence.read").First(&audit).Error)
+	assert.True(t, audit.Success)
+	assert.NotContains(t, audit.Content, "private-")
+}
+
+func TestEvidenceStorage(t *testing.T) {
+	for _, kind := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(kind, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch kind {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql", "postgres":
+				dsn := os.Getenv("TEST_EVIDENCE_" + strings.ToUpper(kind) + "_DSN")
+				if dsn == "" {
+					t.Skip("requires disposable database")
+				}
+				if kind == "mysql" {
+					driver = mysql.Open(dsn)
+				} else {
+					driver = postgres.Open(dsn)
+				}
+			}
+			db, err := gorm.Open(driver)
+			require.NoError(t, err)
+			sql, err := db.DB()
+			require.NoError(t, err)
+			sql.SetMaxOpenConns(1)
+			defer sql.Close()
+			previous := model.DB
+			model.DB = db
+			defer func() { model.DB = previous }()
+			version := "SELECT version()"
+			if kind == "sqlite" {
+				version = "SELECT sqlite_version()"
+			}
+			var ver string
+			require.NoError(t, db.Raw(version).Scan(&ver).Error)
+			t.Log("database:", ver)
+			for _, upgrade := range []bool{false, true} {
+				if upgrade {
+					require.NoError(t, db.AutoMigrate(&model.Log{}))
+					require.NoError(t, db.Create(&model.Log{RequestId: "legacy", Type: 2, Content: "preserved"}).Error)
+				}
+				require.NoError(t, db.AutoMigrate(&model.RequestEvidence{}))
+				now := time.Now()
+				for i, age := range []time.Duration{time.Hour, model.EvidenceWindow + time.Second} {
+					require.NoError(t, db.Create(&model.RequestEvidence{RequestID: fmt.Sprint(i), CreatedAt: now.Add(-age).Unix(), Result: "refusal", TokenID: 42, Sealed: "encrypted"}).Error)
+				}
+				require.NoError(t, db.AutoMigrate(&model.RequestEvidence{}))
+				require.Error(t, db.Create(&model.RequestEvidence{RequestID: "0"}).Error)
+				rows, err := model.ListEvidence("refusal", "", 42, 0, common.RoleRootUser)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Empty(t, rows[0].Sealed)
+				require.NoError(t, model.ExpireEvidence(now))
+				var kept []model.RequestEvidence
+				require.NoError(t, db.Find(&kept).Error)
+				require.Len(t, kept, 1)
+				assert.Equal(t, "encrypted", kept[0].Sealed)
+				assert.True(t, db.Migrator().HasIndex(&model.RequestEvidence{}, "idx_evidence_recent"))
+				if upgrade {
+					var log model.Log
+					require.NoError(t, db.First(&log).Error)
+					assert.Equal(t, "preserved", log.Content)
+					assert.True(t, db.Migrator().HasIndex(&model.Log{}, "idx_logs_request_id"))
+				}
+				require.NoError(t, db.Migrator().DropTable(&model.RequestEvidence{}))
+			}
+		})
+	}
+}
+
+func TestEvidenceOnlyUsesExplicitOpenAIRefusals(t *testing.T) {
+	for _, tc := range []struct{ event, body, reason string }{
+		{"chat", `{"choices":[{"message":{"content":"refusal"}}]}`, ""},
+		{"chat", `{"choices":[{"delta":{"refusal":"denied"}}]}`, "openai_refusal"},
+		{"chat", `{"choices":[{"finish_reason":"content_filter"}]}`, "openai_finish_reason=content_filter"},
+		{"", `{"output":[{"content":[{"type":"refusal"}]}]}`, "openai_refusal"},
+		{"response.completed", `{"response":{"output":[{"content":[{"type":"refusal"}]}]}}`, "openai_refusal"},
+		{"response.refusal.delta", `{"delta":"denied"}`, "openai_refusal"},
+		{"response.failed", `{"response":{"error":{"code":"content_policy_violation"}}}`, "content_policy_violation"},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		service.ObserveOpenAIRefusal(c, []byte(tc.body), tc.event)
+		assert.Equal(t, tc.reason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
 	}
 }

@@ -232,6 +232,11 @@ export interface LogOtherData {
     }
     // Reject / intercept reason (admin only)
     reject_reason?: string
+    claude_diagnostics?: {
+      stop_details?: { category?: string }
+      request?: { max_tokens?: number }
+    }
+    claude_refusal_waived_quota?: number
     task_plugin?: TaskPluginInfo
   }
   root_info?: {
@@ -337,6 +342,7 @@ export interface LogOtherData {
   group?: string
   stream_status?: {
     status?: string
+    response_status?: string
     end_reason?: string
     error_count?: number
     end_error?: string

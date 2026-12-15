@@ -288,7 +288,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// Per-attempt only. Do not clear StreamStatus, conversion diagnostics,
 	// LastError, or billing accumulators — those are request-scoped.
 	info.SendResponseCount = 0
-	if info.ClaudeDiagnostics != nil && info.ClaudeDiagnostics.StopReason == "refusal" {
+	if c != nil {
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
 	}
 	info.ClaudeDiagnostics = nil

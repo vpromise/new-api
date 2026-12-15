@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Button } from '@/components/ui/button'
 import {
   Popover,
   PopoverContent,
@@ -76,6 +77,7 @@ import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
+import { EvidenceBadge } from '../request-evidence'
 import { RequestPluginLogMarker } from '../request-plugin-record'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
@@ -393,6 +395,65 @@ export function useCommonLogsColumns(
 
     if (isAdmin) {
       columns.push(
+        {
+          id: 'risk',
+          header: t('Risk'),
+          size: 148,
+          cell: function RiskCell({ row }) {
+            const [open, setOpen] = useState(false)
+            const log = row.original
+            if (!isDisplayableLogType(log.type)) return null
+            const other = parseLogOther(log.other)
+            const category =
+              other?.admin_info?.claude_diagnostics?.stop_details?.category
+            let result:
+              | 'normal'
+              | 'review'
+              | 'refusal'
+              | 'failure'
+              | 'interrupted'
+              | 'zero' = 'normal'
+            if (log.risk) result = log.risk
+            else if (other?.admin_info?.reject_reason) {
+              result = ['reasoning_extraction', 'frontier_llm'].includes(
+                category ?? ''
+              )
+                ? 'review'
+                : 'refusal'
+            } else if (
+              log.type === 5 ||
+              other?.stream_status?.response_status === 'failed'
+            ) {
+              result = 'failure'
+            } else if (other?.stream_status?.status === 'error') {
+              result = 'interrupted'
+            } else if (
+              log.completion_tokens === 0 &&
+              [
+                '/v1/messages',
+                '/v1/chat/completions',
+                '/v1/responses',
+                '/v1/completions',
+              ].includes(other?.request_path ?? '')
+            ) {
+              result = 'zero'
+            }
+            return (
+              <>
+                <Button variant='ghost' size='sm' onClick={() => setOpen(true)}>
+                  <EvidenceBadge result={result} />
+                </Button>
+                <DetailsDialog
+                  log={log}
+                  isAdmin={isAdmin}
+                  isRoot={isRoot}
+                  open={open}
+                  onOpenChange={setOpen}
+                />
+              </>
+            )
+          },
+        },
         {
           id: 'channel',
           header: t('Channel'),

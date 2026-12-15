@@ -43,6 +43,9 @@ export const usageLogSchema = z.object({
   group: z.string().default(''),
   ip: z.string().default(''),
   other: z.string().default(''),
+  risk: z
+    .enum(['normal', 'refusal', 'review', 'zero', 'failure', 'interrupted'])
+    .optional(),
   request_id: z.string().default(''),
   upstream_request_id: z.string().default(''),
 })

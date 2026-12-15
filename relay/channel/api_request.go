@@ -570,8 +570,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	c.Set(common2.UpstreamRequestIdKey, "")
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		service.RecordEvidenceAttempt(c, "", 0)
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()
@@ -595,7 +597,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			resp.Proto)
 	}
 
-	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
+	upID := resp.Header.Get("X-CodexProxy-Request-Id")
+	resp.Header.Del("X-CodexProxy-Request-Id")
+	if upID == "" {
+		upID = resp.Header.Get(common2.RequestIdKey)
+	}
+	service.RecordEvidenceAttempt(c, upID, resp.StatusCode)
+	if upID != "" && len(upID) <= 128 {
 		c.Set(common2.UpstreamRequestIdKey, upID)
 	}
 

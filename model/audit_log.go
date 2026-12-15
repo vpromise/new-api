@@ -72,6 +72,11 @@ func AccessTokenFingerprint(token string) string {
 // RecordAuditLog captures safe request metadata only; raw URLs, query strings,
 // credentials and response/request bodies must never enter this table.
 func RecordAuditLog(c *gin.Context, entry AuditLog) {
+	_ = RecordAuditLogChecked(c, entry)
+}
+
+// RecordAuditLogChecked allows sensitive reads to fail closed if auditing fails.
+func RecordAuditLogChecked(c *gin.Context, entry AuditLog) error {
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
@@ -114,14 +119,14 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 	}
 	if LOG_DB == nil {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
-		return
+		return errors.New("log database unavailable")
 	}
 	var row any = &entry
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		encoded, err := common.Marshal(entry.Other)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
-			return
+			return err
 		}
 		// The ClickHouse GORM insert callback passes structs to the native
 		// driver without resolving their Valuer. Bind this column's JSON
@@ -133,7 +138,9 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 	}
 	if err := LOG_DB.Table("audit_logs").Create(row).Error; err != nil {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
+		return err
 	}
+	return nil
 }
 
 func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {

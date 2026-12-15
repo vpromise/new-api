@@ -18,11 +18,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, test } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+
+import { api } from '@/lib/api'
 
 import type { UsageLog } from '../../data/schema'
 import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
+import { RequestEvidence } from '../request-evidence'
 
 const queryClients: QueryClient[] = []
 
@@ -66,6 +70,8 @@ function renderDetails(isAdmin: boolean): void {
         log={makeLog({
           admin_info: {
             reject_reason: 'blocked by channel policy',
+            claude_diagnostics: { stop_details: { category: 'cyber' } },
+            claude_refusal_waived_quota: 42,
           },
         })}
         isAdmin={isAdmin}
@@ -88,6 +94,8 @@ describe('usage log reject reason', () => {
   test('shows the nested admin reject reason to admins', () => {
     renderDetails(true)
 
+    expect(screen.getByText('cyber')).toBeInTheDocument()
+    expect(screen.getByText('Fee waived')).toBeInTheDocument()
     expect(screen.getByText('Reject Reason')).toBeInTheDocument()
     expect(screen.getByText('blocked by channel policy')).toBeInTheDocument()
   })
@@ -95,7 +103,72 @@ describe('usage log reject reason', () => {
   test('hides the nested admin reject reason from non-admin users', () => {
     renderDetails(false)
 
+    expect(screen.queryByText('cyber')).toBeNull()
+    expect(screen.queryByText('Fee waived')).toBeNull()
     expect(screen.queryByText('Reject Reason')).toBeNull()
     expect(screen.queryByText('blocked by channel policy')).toBeNull()
   })
+})
+
+test('alerts open a filtered list and fetch audited details only on expansion', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  queryClients.push(client)
+  const item = {
+    id: 7,
+    user_id: 3,
+    token_id: 12,
+    channel_id: 4,
+    request_id: 'trace-77',
+    created_at: 1,
+    model: 'test-model',
+    route: '/v1/messages',
+    status: 200,
+    result: 'refusal',
+    input: 42,
+    output: 0,
+  }
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url.endsWith('/7')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            category: 'cyber',
+            reason: 'claude_stop_reason=refusal',
+            waived: true,
+            attempts: [
+              { sequence: 1, channel: 4, id: 'proxy-77', status: 200 },
+            ],
+          },
+        },
+      }
+    }
+    const empty =
+      (config?.params as { result?: string } | undefined)?.result === 'zero'
+    return { data: { success: true, enabled: true, data: empty ? [] : [item] } }
+  })
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <RequestEvidence />
+      </QueryClientProvider>
+    )
+    await user.click(
+      await screen.findByRole('button', { name: /Request evidence/ })
+    )
+    const expand = await screen.findByRole('button', { name: 'View evidence' })
+    expect(expand).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByText('proxy-77')).toBeNull()
+    await user.click(expand)
+    expect(await screen.findByText('proxy-77')).toBeInTheDocument()
+    expect(screen.getByText('cyber')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Zero output' }))
+    expect(await screen.findByText('No results')).toBeInTheDocument()
+    expect(screen.queryByText('proxy-77')).toBeNull()
+  } finally {
+    get.mockRestore()
+  }
 })

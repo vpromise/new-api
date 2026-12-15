@@ -61,6 +61,11 @@ func GetAllLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if service.Evidence != nil {
+		if err := model.AttachEvidenceResults(logs); err != nil {
+			common.SysError("request risk lookup failed")
+		}
+	}
 	if c.GetInt("role") < common.RoleRootUser {
 		model.FormatAdminLogs(logs)
 	} else {
