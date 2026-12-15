@@ -112,6 +112,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			if delivery, ok := common.GetContextKeyType[*service.StreamDelivery](c, constant.ContextKeyStreamDelivery); ok && delivery != nil && (delivery.Disconnected || delivery.Gateway == "write_failed" || delivery.Gateway == "flush_failed") {
+				// A failed writer cannot safely carry an additional error event.
+				return
+			}
 			if relayFormat == types.RelayFormatClaude && !c.Writer.Written() {
 				writeClaudeRelayError(c, newAPIError)
 				return

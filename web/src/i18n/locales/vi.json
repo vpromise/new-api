@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "Gián đoạn đã tính phí",
+    "Flushed by gateway": "Cổng đã đẩy dữ liệu",
+    "Write failed": "Ghi thất bại",
+    "Flush failed": "Đẩy bộ đệm thất bại",
+    "Upstream stop event": "Đã nhận tín hiệu kết thúc",
+    "Gateway": "Cổng",
+    "Disconnect detected": "Phát hiện ngắt kết nối",
+    "Thinking display": "Hiển thị suy luận",
+    "First frame": "Khung đầu tiên",
+    "First text": "Văn bản đầu tiên",
+    "Longest frame gap": "Khoảng cách khung lớn nhất",
+    "Last frame": "Khung cuối cùng",
     "Upstream refusal": "Nhà cung cấp từ chối",
     "Priority review": "Ưu tiên kiểm tra",
     "Zero output": "Không có đầu ra",

@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -91,6 +92,24 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string, reported *nativeStreamUsage) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
+	if reported != nil && reported.delivery != nil {
+		d := reported.delivery
+		elapsed := max(int64(0), reported.receivedAt.Sub(info.StartTime).Milliseconds())
+		if d.FirstFrameMS == nil {
+			d.FirstFrameMS = &elapsed
+		}
+		if d.LastFrameMS != nil {
+			d.MaxGapMS = max(d.MaxGapMS, elapsed-*d.LastFrameMS)
+		}
+		d.LastFrameMS = &elapsed
+		if err == nil {
+			d.UpstreamStop = claudeResponse.Type == "message_stop"
+			block, delta := claudeResponse.ContentBlock, claudeResponse.Delta
+			if d.FirstTextMS == nil && ((block != nil && block.Type == "text" && block.GetText() != "") || (delta != nil && delta.Type == "text_delta" && delta.GetText() != "")) {
+				d.FirstTextMS = &elapsed
+			}
+		}
+	}
 	if err != nil {
 		common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
@@ -126,7 +145,7 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		info.ObserveResponseModel(claudeResponse.Message.Model)
 	}
 	observeClaudeResponse(c, info, &claudeResponse, rawUsage, data, nil)
-	if claudeResponse.Type == "message_stop" {
+	if claudeResponse.Type == "message_stop" && info.RelayFormat != types.RelayFormatClaude {
 		info.StreamStatus.MarkCompleted()
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
@@ -145,7 +164,27 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			}
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
-		helper.ClaudeChunkData(c, claudeResponse, data)
+		if writeErr := helper.ClaudeChunkData(c, claudeResponse, data); writeErr != nil {
+			if reported != nil && reported.delivery != nil {
+				d := reported.delivery
+				switch {
+				case c.Request.Context().Err() != nil:
+					d.Gateway = "cancelled"
+					d.Disconnected = true
+				case errors.Is(writeErr, helper.ErrClaudeFlush):
+					d.Gateway = "flush_failed"
+				default:
+					d.Gateway = "write_failed"
+				}
+			}
+			return types.NewErrorWithStatusCode(writeErr, types.ErrorCodeBadResponseBody, 499, types.ErrOptionWithSkipRetry())
+		}
+		if claudeResponse.Type == "message_stop" {
+			if reported != nil && reported.delivery != nil {
+				reported.delivery.Gateway = "flushed"
+			}
+			info.StreamStatus.MarkCompleted()
+		}
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		state, err := claudeToChatStreamState(info)
 		if err != nil {
@@ -405,6 +444,8 @@ func applyClaudeCacheUsage(dst *dto.Usage, src *dto.ClaudeUsage) {
 
 // Track only confirmed terminal usage for an interrupted native stream.
 type nativeStreamUsage struct {
+	delivery             *service.StreamDelivery
+	receivedAt           time.Time
 	toolID               string
 	toolIndex            int
 	signatures           *thinkingSignatureStream
@@ -416,7 +457,7 @@ type nativeStreamUsage struct {
 func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, raw ojson.Result) {
 	switch event.Type {
 	case "message_start":
-		*u = nativeStreamUsage{signatures: u.signatures}
+		*u = nativeStreamUsage{signatures: u.signatures, delivery: u.delivery, receivedAt: u.receivedAt}
 		if event.Message != nil && event.Message.Usage != nil {
 			u.thinking = event.Message.Usage.OutputTokensDetails
 			u.needsBillingSnapshot = event.Message.Usage.BillingUsage != nil
@@ -467,13 +508,22 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	native := info.ChannelType == constant.ChannelTypeAnthropic && info.RelayFormat == types.RelayFormatClaude
 	var reported *nativeStreamUsage
 	if native {
-		reported = &nativeStreamUsage{}
+		reported = &nativeStreamUsage{delivery: &service.StreamDelivery{Gateway: "incomplete"}}
+		if req, ok := info.Request.(*dto.ClaudeRequest); ok && req != nil && req.Thinking != nil {
+			switch req.Thinking.Display {
+			case "omitted", "summarized":
+				reported.delivery.Display = req.Thinking.Display
+			}
+		}
 		if service.ClaudeNativeRouteEnabled(c, info.OriginModelName) {
 			reported.signatures = &thinkingSignatureStream{}
 		}
 	}
 	var err *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if native {
+			reported.receivedAt = sr.ReceivedAt
+		}
 		err = handleStreamResponseData(c, info, claudeInfo, data, reported)
 		if err != nil {
 			sr.Stop(err)
@@ -483,6 +533,14 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 			sr.Done()
 		}
 	})
+	if native {
+		d := reported.delivery
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+			d.Disconnected = true
+		}
+		common.SetContextKey(c, constant.ContextKeyStreamDelivery, d)
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
 	info.StreamStatus.RequireTerminal()
 	if native && info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) {
 		if err == nil {

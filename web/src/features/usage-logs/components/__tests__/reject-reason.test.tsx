@@ -126,7 +126,7 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
     model: 'test-model',
     route: '/v1/messages',
     status: 200,
-    result: 'refusal',
+    result: 'charged_interruption',
     input: 42,
     output: 0,
   }
@@ -137,7 +137,15 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
           success: true,
           data: {
             category: 'cyber',
-            reason: 'claude_stop_reason=refusal',
+            reason: 'flush_failed',
+            delivery: {
+              gateway: 'flush_failed',
+              upstream_stop: true,
+              disconnected: false,
+              first_frame_ms: 0,
+              max_gap_ms: 451,
+              last_frame_ms: 500,
+            },
             waived: true,
             attempts: [
               { sequence: 1, channel: 4, id: 'proxy-77', status: 200 },
@@ -159,6 +167,9 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
     await user.click(
       await screen.findByRole('button', { name: /Request evidence/ })
     )
+    await user.click(
+      await screen.findByRole('button', { name: 'Charged interruption' })
+    )
     const expand = await screen.findByRole('button', { name: 'View evidence' })
     expect(expand).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('proxy-77')).toBeNull()
@@ -170,6 +181,16 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
     await user.click(expand)
     expect(await screen.findByText('proxy-77')).toBeInTheDocument()
     expect(screen.getByText('cyber')).toBeInTheDocument()
+    expect(screen.getByText('Flush failed')).toBeInTheDocument()
+    expect(screen.getByText('0 ms')).toBeInTheDocument()
+    expect(screen.getByText('451 ms')).toBeInTheDocument()
+    expect(
+      get.mock.calls.some(
+        ([, options]) =>
+          (options?.params as { result?: string } | undefined)?.result ===
+          'charged_interruption'
+      )
+    ).toBe(true)
     await user.click(screen.getByRole('button', { name: 'Zero output' }))
     expect(await screen.findByText('No results')).toBeInTheDocument()
     expect(screen.queryByText('proxy-77')).toBeNull()

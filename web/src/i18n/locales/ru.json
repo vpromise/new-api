@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "Прерывание с оплатой",
+    "Flushed by gateway": "Шлюз сбросил буфер",
+    "Write failed": "Ошибка записи",
+    "Flush failed": "Ошибка сброса буфера",
+    "Upstream stop event": "Получен сигнал завершения",
+    "Gateway": "Шлюз",
+    "Disconnect detected": "Обнаружен разрыв связи",
+    "Thinking display": "Режим отображения размышлений",
+    "First frame": "Первый кадр",
+    "First text": "Первый текст",
+    "Longest frame gap": "Максимальная пауза",
+    "Last frame": "Последний кадр",
     "Upstream refusal": "Отказ провайдера",
     "Priority review": "Срочная проверка",
     "Zero output": "Нет вывода",

@@ -80,7 +80,9 @@ func ListEvidence(result, requestID string, token int, before int64, role int) (
 		q = q.Where("result <> ?", "normal")
 	case "refusal":
 		q = q.Where("result IN ?", []string{"refusal", "review"})
-	case "review", "zero", "interrupted", "failure", "normal":
+	case "interrupted":
+		q = q.Where("result IN ?", []string{"interrupted", "charged_interruption"})
+	case "review", "zero", "charged_interruption", "failure", "normal":
 		q = q.Where("result = ?", result)
 	case "":
 	default:

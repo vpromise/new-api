@@ -244,7 +244,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	dataChan := make(chan string, 10)
+	type frame struct {
+		data string
+		at   time.Time
+	}
+	dataChan := make(chan frame, 10)
 	sr := newStreamResult(info.StreamStatus)
 
 	wg.Add(1)
@@ -257,12 +261,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
+		for frame := range dataChan {
+			sr.ReceivedAt = frame.at
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
-				dataHandler(data, sr)
+				dataHandler(frame.data, sr)
 			}()
 			if sr.IsStopped() {
 				return
@@ -311,7 +316,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				info.ReceivedResponseCount++
 
 				select {
-				case dataChan <- data:
+				case dataChan <- frame{data, time.Now()}:
 				case <-ctx.Done():
 					return
 				case <-stopChan:

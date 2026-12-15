@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "課金済みの中断",
+    "Flushed by gateway": "ゲートウェイが書き出し済み",
+    "Write failed": "書き込み失敗",
+    "Flush failed": "フラッシュ失敗",
+    "Upstream stop event": "上流の終了イベント受信",
+    "Gateway": "ゲートウェイ",
+    "Disconnect detected": "切断を検出",
+    "Thinking display": "思考の表示設定",
+    "First frame": "最初のフレーム",
+    "First text": "最初のテキスト",
+    "Longest frame gap": "最大フレーム間隔",
+    "Last frame": "最後のフレーム",
     "Upstream refusal": "上流の拒否",
     "Priority review": "優先確認",
     "Zero output": "出力なし",

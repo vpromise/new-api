@@ -227,14 +227,27 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	return nil
 }
 
-func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
-	if requestContextDone(c) {
-		return
-	}
+var (
+	ErrClaudeWrite = errors.New("Claude stream write failed")
+	ErrClaudeFlush = errors.New("Claude stream flush failed")
+)
 
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", data)})
-	_ = FlushWriter(c)
+func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
+	if requestContextDone(c) {
+		return c.Request.Context().Err()
+	}
+	event := common.CustomEvent{Data: "event: " + resp.Type + "\n"}
+	if err := event.Render(c.Writer); err != nil {
+		return ErrClaudeWrite
+	}
+	event.Data = "data: " + data
+	if err := event.Render(c.Writer); err != nil {
+		return ErrClaudeWrite
+	}
+	if err := FlushWriter(c); err != nil {
+		return ErrClaudeFlush
+	}
+	return nil
 }
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {

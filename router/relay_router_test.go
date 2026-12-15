@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -1468,6 +1469,13 @@ func TestEvidenceStorage(t *testing.T) {
 				}
 				require.NoError(t, db.AutoMigrate(&model.RequestEvidence{}))
 				require.Error(t, db.Create(&model.RequestEvidence{RequestID: "0"}).Error)
+				require.NoError(t, db.Create(&model.RequestEvidence{RequestID: "charged", CreatedAt: now.Unix(), Result: "charged_interruption", TokenID: 41, Sealed: "encrypted"}).Error)
+				for _, filter := range []string{"charged_interruption", "interrupted", "alerts"} {
+					charged, err := model.ListEvidence(filter, "", 41, 0, common.RoleRootUser)
+					require.NoError(t, err)
+					require.Len(t, charged, 1)
+				}
+				require.NoError(t, db.Where("request_id = ?", "charged").Delete(&model.RequestEvidence{}).Error)
 				rows, err := model.ListEvidence("refusal", "", 42, 0, common.RoleRootUser)
 				require.NoError(t, err)
 				require.Len(t, rows, 1)
@@ -1582,6 +1590,121 @@ func TestEvidenceStreamOutcomes(t *testing.T) {
 			detail, err := codec.Open(e)
 			require.NoError(t, err)
 			assert.True(t, detail.Estimated)
+		})
+	}
+}
+
+// Fail a single downstream operation while the upstream still produces valid SSE.
+type failingClaudeWriter struct {
+	http.ResponseWriter
+	mode     string
+	cancel   context.CancelFunc
+	terminal bool
+}
+
+func (w *failingClaudeWriter) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), "message_stop") {
+		w.terminal = true
+		if w.mode == "cancel" {
+			w.cancel()
+			return 0, io.ErrClosedPipe
+		}
+	}
+	if w.terminal && w.mode == "write" || w.mode == "early" && strings.Contains(string(b), "text_delta") {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseWriter.Write(b)
+}
+func (w *failingClaudeWriter) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
+func (w *failingClaudeWriter) FlushError() error {
+	if w.mode == "flush" && w.terminal {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func TestNativeStreamDelivery(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_API_COMPATIBILITY", "true")
+	codec, err := service.NewEvidenceCodec([]byte(strings.Repeat("t", 32)))
+	require.NoError(t, err)
+	previous := service.Evidence
+	service.Evidence = codec
+	t.Cleanup(func() { service.Evidence = previous })
+	for _, tc := range []struct {
+		mode, result, stage string
+		stop, charged       bool
+	}{
+		{"ok", "normal", "flushed", true, true},
+		{"write", "charged_interruption", "write_failed", true, true},
+		{"cancel", "charged_interruption", "cancelled", true, true},
+		{"flush", "charged_interruption", "flush_failed", true, true},
+		{"early", "interrupted", "write_failed", false, false},
+		{"eof", "charged_interruption", "incomplete", false, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			h := newRelayHarness(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.RequestEvidence{}))
+			handler := h.gateway.Config.Handler
+			h.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				handler.ServeHTTP(&failingClaudeWriter{ResponseWriter: w, mode: tc.mode, cancel: cancel}, r.WithContext(ctx))
+			}))
+			defer h.gateway.Close()
+			ch := h.newChannel(constant.ChannelTypeAnthropic, "fixture")
+			ch.Models = "claude-opus-4-6"
+			ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+			h.install(t, ch)
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				emit := func(s string) { _, _ = io.WriteString(w, "data: "+s+"\n\n") }
+				emit(`{"type":"message_start","message":{"id":"msg_fixture","model":"claude-opus-4-6","usage":{"input_tokens":77,"output_tokens":1}}}`)
+				emit(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"private-answer"}}`)
+				emit(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
+				if tc.mode != "eof" {
+					emit(`{"type":"message_stop"}`)
+				}
+			}
+			res := h.sendWithHeaders(t, "/v1/messages", `{"model":"claude-opus-4-6","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hello"}]}`, http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}})
+			h.waitIdle(t)
+			require.Equal(t, 200, res.status)
+			require.Len(t, h.upstream.captured(), 1)
+			state := gjson.Get(res.log.Other, "stream_status.response_status").Str
+			assert.Equal(t, tc.charged, res.quota > 0)
+			if tc.charged && tc.mode != "ok" {
+				assert.Equal(t, "failed", state)
+			}
+			if tc.mode == "ok" {
+				assert.Equal(t, "completed", state)
+				assert.Contains(t, res.body, "event: message_stop")
+			}
+			if tc.mode == "write" || tc.mode == "early" {
+				assert.NotContains(t, res.body, "event: message_stop")
+			}
+			var e model.RequestEvidence
+			require.NoError(t, model.DB.First(&e).Error)
+			assert.Equal(t, tc.result, e.Result)
+			detail, err := codec.Open(e)
+			require.NoError(t, err)
+			raw, err := common.Marshal(detail)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), "private-answer")
+			trace := gjson.GetBytes(raw, "delivery")
+			assert.Equal(t, tc.stage, trace.Get("gateway").Str)
+			assert.Equal(t, tc.stop, trace.Get("upstream_stop").Bool())
+			assert.Equal(t, tc.mode == "cancel", trace.Get("disconnected").Bool())
+			assert.True(t, trace.Get("first_text_ms").Exists())
+			assert.LessOrEqual(t, trace.Get("first_frame_ms").Int(), trace.Get("first_text_ms").Int())
+			assert.LessOrEqual(t, trace.Get("first_text_ms").Int(), trace.Get("last_frame_ms").Int())
+			assert.NotContains(t, res.log.Other, "private-answer")
+			if tc.mode == "cancel" || tc.mode == "write" || tc.mode == "flush" {
+				assert.NotContains(t, res.body, "event: error")
+			}
+			if tc.charged && tc.mode != "ok" {
+				rows, err := model.ListEvidence("charged_interruption", "", h.tokenID, 0, common.RoleRootUser)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+			}
 		})
 	}
 }

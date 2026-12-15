@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "Charged interruption",
+    "Flushed by gateway": "Flushed by gateway",
+    "Write failed": "Write failed",
+    "Flush failed": "Flush failed",
+    "Upstream stop event": "Upstream stop event",
+    "Gateway": "Gateway",
+    "Disconnect detected": "Disconnect detected",
+    "Thinking display": "Thinking display",
+    "First frame": "First frame",
+    "First text": "First text",
+    "Longest frame gap": "Longest frame gap",
+    "Last frame": "Last frame",
     "Upstream refusal": "Upstream refusal",
     "Priority review": "Priority review",
     "Zero output": "Zero output",

@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "斷流已扣費",
+    "Flushed by gateway": "閘道已寫出",
+    "Write failed": "寫入失敗",
+    "Flush failed": "輸出刷新失敗",
+    "Upstream stop event": "收到上游結束幀",
+    "Gateway": "閘道",
+    "Disconnect detected": "偵測到下游中斷",
+    "Thinking display": "思考顯示模式",
+    "First frame": "首幀耗時",
+    "First text": "首段文字耗時",
+    "Longest frame gap": "最大幀間隔",
+    "Last frame": "末幀耗時",
     "Upstream refusal": "上游拒答",
     "Priority review": "重點複核",
     "Zero output": "零輸出待查",

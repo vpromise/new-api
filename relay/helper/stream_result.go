@@ -2,6 +2,7 @@ package helper
 
 import (
 	"errors"
+	"time"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -11,9 +12,10 @@ import (
 // to record soft errors, signal fatal stops, or mark normal completion.
 // StreamScannerHandler checks IsStopped() after each callback invocation.
 type StreamResult struct {
-	status  *relaycommon.StreamStatus
-	stopped bool
-	done    bool
+	ReceivedAt time.Time // Arrival at the scanner, before queueing for the writer.
+	status     *relaycommon.StreamStatus
+	stopped    bool
+	done       bool
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {

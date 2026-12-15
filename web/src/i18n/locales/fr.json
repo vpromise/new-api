@@ -1,5 +1,17 @@
 {
   "translation": {
+    "Charged interruption": "Interruption facturée",
+    "Flushed by gateway": "Envoi effectué par la passerelle",
+    "Write failed": "Échec de l’écriture",
+    "Flush failed": "Échec de l’envoi du tampon",
+    "Upstream stop event": "Fin reçue en amont",
+    "Gateway": "Passerelle",
+    "Disconnect detected": "Déconnexion détectée",
+    "Thinking display": "Affichage du raisonnement",
+    "First frame": "Première trame",
+    "First text": "Premier texte",
+    "Longest frame gap": "Intervalle maximal",
+    "Last frame": "Dernière trame",
     "Upstream refusal": "Refus du fournisseur",
     "Priority review": "Examen prioritaire",
     "Zero output": "Sortie vide",

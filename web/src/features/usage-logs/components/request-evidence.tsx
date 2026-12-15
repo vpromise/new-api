@@ -58,6 +58,7 @@ const results = [
   'refusal',
   'review',
   'zero',
+  'charged_interruption',
   'interrupted',
   'failure',
   'normal',
@@ -77,7 +78,23 @@ type Entry = {
   input: number | null
   output: number | null
 }
+type Delivery = {
+  upstream_stop: boolean
+  disconnected: boolean
+  gateway:
+    | 'flushed'
+    | 'write_failed'
+    | 'flush_failed'
+    | 'cancelled'
+    | 'incomplete'
+  first_frame_ms?: number
+  first_text_ms?: number
+  last_frame_ms?: number
+  max_gap_ms: number
+  display?: string
+}
 type Detail = {
+  delivery?: Delivery
   category?: string
   reason?: string
   end?: string
@@ -101,6 +118,7 @@ function useLabels() {
     refusal: t('Upstream refusal'),
     review: t('Priority review'),
     zero: t('Zero output'),
+    charged_interruption: t('Charged interruption'),
     interrupted: t('Interrupted'),
     failure: t('Failed'),
     normal: t('Normal'),
@@ -110,7 +128,10 @@ function useLabels() {
 
 export function EvidenceBadge(props: { result: Result }) {
   const labels = useLabels()
-  const danger = props.result === 'refusal' || props.result === 'review'
+  const danger =
+    props.result === 'refusal' ||
+    props.result === 'review' ||
+    props.result === 'charged_interruption'
   let variant: 'danger' | 'success' | 'warning' | 'orange' = 'warning'
   if (danger) variant = 'danger'
   if (props.result === 'normal') variant = 'success'
@@ -122,6 +143,43 @@ export function EvidenceBadge(props: { result: Result }) {
       label={labels[props.result]}
       copyable={false}
     />
+  )
+}
+
+function DeliveryFields(props: { delivery: Delivery }) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const d = props.delivery
+  const states = {
+    flushed: t('Flushed by gateway'),
+    write_failed: t('Write failed'),
+    flush_failed: t('Flush failed'),
+    cancelled: t('Cancelled'),
+    incomplete: t('Interrupted'),
+  }
+  const ms = (n?: number) => (n == null ? '—' : `${formatNumber(n, locale)} ms`)
+  return (
+    <>
+      <DetailRow
+        label={t('Upstream stop event')}
+        value={d.upstream_stop ? t('Yes') : t('No')}
+      />
+      <DetailRow
+        label={t('Gateway')}
+        value={states[d.gateway] ?? t('Unknown')}
+      />
+      <DetailRow
+        label={t('Disconnect detected')}
+        value={d.disconnected ? t('Yes') : t('No')}
+      />
+      {d.display && (
+        <DetailRow label={t('Thinking display')} value={d.display} />
+      )}
+      <DetailRow label={t('First frame')} value={ms(d.first_frame_ms)} />
+      <DetailRow label={t('First text')} value={ms(d.first_text_ms)} />
+      <DetailRow label={t('Longest frame gap')} value={ms(d.max_gap_ms)} />
+      <DetailRow label={t('Last frame')} value={ms(d.last_frame_ms)} />
+    </>
   )
 }
 
@@ -154,6 +212,7 @@ function EvidenceFields(props: { entry: Entry }) {
         label={t('Reason')}
         value={data.reason || data.end || t('Unknown')}
       />
+      {data.delivery && <DeliveryFields delivery={data.delivery} />}
       <DetailRow label={t('Category')} value={data.category || t('Unknown')} />
       {data.quota != null && (
         <DetailRow label={t('Cost')} value={formatLogQuota(data.quota)} />
@@ -215,7 +274,8 @@ function EvidenceItem(props: { entry: Entry }) {
 }
 
 export function RequestEvidence() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const labels = useLabels()
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<Result | 'alerts'>('alerts')
@@ -241,7 +301,7 @@ export function RequestEvidence() {
         (
           await api.get<{ success: boolean; data: Entry[]; enabled: boolean }>(
             '/api/log/evidence/',
-            { params: { result: 'refusal' } }
+            { params: { result: 'alerts' } }
           )
         ).data
       ),
@@ -283,7 +343,7 @@ export function RequestEvidence() {
             variant='danger'
             size='sm'
             copyable={false}
-            label={`${labels.refusal} ${count > 50 ? '50+' : count}`}
+            label={`${labels.alerts} ${count > 50 ? '50+' : formatNumber(count, locale)}`}
           />
         )}
       </Button>
