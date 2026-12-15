@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "上流エラー",
+    "Missing message start": "開始イベントがありません",
+    "Missing final message delta": "終了理由のイベントがありません",
+    "Missing final usage": "最終使用量がありません",
     "Charged interruption": "課金済みの中断",
     "Flushed by gateway": "ゲートウェイが書き出し済み",
     "Write failed": "書き込み失敗",

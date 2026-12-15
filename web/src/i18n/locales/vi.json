@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "Lỗi từ dịch vụ nguồn",
+    "Missing message start": "Thiếu sự kiện bắt đầu tin nhắn",
+    "Missing final message delta": "Thiếu cập nhật cuối của tin nhắn",
+    "Missing final usage": "Thiếu số liệu sử dụng cuối cùng",
     "Charged interruption": "Gián đoạn đã tính phí",
     "Flushed by gateway": "Cổng đã đẩy dữ liệu",
     "Write failed": "Ghi thất bại",

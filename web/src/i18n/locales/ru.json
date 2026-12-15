@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "Ошибка поставщика",
+    "Missing message start": "Нет начала сообщения",
+    "Missing final message delta": "Нет заключительного обновления сообщения",
+    "Missing final usage": "Нет итоговых данных об использовании",
     "Charged interruption": "Прерывание с оплатой",
     "Flushed by gateway": "Шлюз сбросил буфер",
     "Write failed": "Ошибка записи",

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -792,6 +793,7 @@ func TestClaudeInterruptedStreamSettlement(t *testing.T) {
 		{"zero_reported_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":0`, 1), 200, 0, false},
 		{"negative_final_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":-1`, 1), 200, -1, false},
 		{"overflow_final_output", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":9223372036854775807`, 1), 200, -1, false},
+		{"input_only_without_stop", start + strings.Replace(delta, `"output_tokens":5`, `"input_tokens":77`, 1), 200, -1, false},
 		{"no_final_usage", start + strings.Replace(delta, `"output_tokens":5`, "", 1), 200, -1, false},
 		{"no_stop_reason", start + strings.Replace(delta, `"end_turn"`, "null", 1), 200, -1, false},
 		{"estimated_final", start + strings.Replace(delta, `"output_tokens":5`, `"output_tokens":5,"billing_usage":{"estimated":true}`, 1), 200, -1, false},
@@ -1459,6 +1461,11 @@ func TestEvidenceStorage(t *testing.T) {
 			t.Log("database:", ver)
 			for _, upgrade := range []bool{false, true} {
 				if upgrade {
+					// Recreate the previous evidence table, with rows written before the
+					// optional delivery classification existed.
+					require.NoError(t, db.AutoMigrate(&model.RequestEvidence{}))
+					require.NoError(t, db.Migrator().DropColumn(&model.RequestEvidence{}, "Interruption"))
+					require.NoError(t, db.Omit("Interruption").Create(&model.RequestEvidence{RequestID: "legacy-stream", CreatedAt: time.Now().Unix(), TokenID: 41, Result: "charged_interruption", Sealed: "legacy-sealed"}).Error)
 					require.NoError(t, db.AutoMigrate(&model.Log{}))
 					require.NoError(t, db.Create(&model.Log{RequestId: "legacy", Type: 2, Content: "preserved"}).Error)
 				}
@@ -1469,13 +1476,25 @@ func TestEvidenceStorage(t *testing.T) {
 				}
 				require.NoError(t, db.AutoMigrate(&model.RequestEvidence{}))
 				require.Error(t, db.Create(&model.RequestEvidence{RequestID: "0"}).Error)
-				require.NoError(t, db.Create(&model.RequestEvidence{RequestID: "charged", CreatedAt: now.Unix(), Result: "charged_interruption", TokenID: 41, Sealed: "encrypted"}).Error)
+				if !upgrade {
+					require.NoError(t, db.Create(&model.RequestEvidence{RequestID: "legacy-stream", CreatedAt: now.Unix(), TokenID: 41, Result: "charged_interruption", Sealed: "legacy-sealed"}).Error)
+				}
+				require.NoError(t, db.Create(&model.RequestEvidence{RequestID: "mixed", CreatedAt: now.Unix(), TokenID: 41, Result: "review", Interruption: "charged_interruption", Sealed: "mixed-sealed"}).Error)
 				for _, filter := range []string{"charged_interruption", "interrupted", "alerts"} {
 					charged, err := model.ListEvidence(filter, "", 41, 0, common.RoleRootUser)
 					require.NoError(t, err)
-					require.Len(t, charged, 1)
+					require.Len(t, charged, 2)
+					assert.Equal(t, "review", charged[0].Result)
+					assert.Equal(t, "charged_interruption", charged[0].Interruption)
+					assert.Empty(t, charged[1].Interruption)
 				}
-				require.NoError(t, db.Where("request_id = ?", "charged").Delete(&model.RequestEvidence{}).Error)
+				filtered, err := model.ListEvidence("charged_interruption", "mixed", 42, 0, common.RoleRootUser)
+				require.NoError(t, err)
+				assert.Empty(t, filtered)
+				logs := []*model.Log{{RequestId: "mixed", Type: model.LogTypeConsume}}
+				require.NoError(t, model.AttachEvidenceResults(logs, common.RoleRootUser))
+				assert.Equal(t, "charged_interruption", logs[0].Risk)
+				require.NoError(t, db.Where("token_id = ?", 41).Delete(&model.RequestEvidence{}).Error)
 				rows, err := model.ListEvidence("refusal", "", 42, 0, common.RoleRootUser)
 				require.NoError(t, err)
 				require.Len(t, rows, 1)
@@ -1630,18 +1649,39 @@ func TestNativeStreamDelivery(t *testing.T) {
 	previous := service.Evidence
 	service.Evidence = codec
 	t.Cleanup(func() { service.Evidence = previous })
+	const start = `{"type":"message_start","message":{"id":"msg_test","model":"claude-opus-4-6","content":[],"usage":{"input_tokens":77,"output_tokens":0}}}`
+	const text = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"private-answer"}}`
+	const delta = `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`
+	const deny = `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"general_harms"}},"usage":{"output_tokens":0}}`
+	const fail = `{"type":"error","error":{"type":"overloaded_error","message":"fixture"}}`
+	const stop = `{"type":"message_stop"}`
+	complete := []string{start, text, delta, stop}
+	refused := []string{start, deny, stop}
 	for _, tc := range []struct {
-		mode, result, stage string
-		stop, charged       bool
+		name, mode, result, stage, reason string
+		frames                            []string
+		charged, waived                   bool
 	}{
-		{"ok", "normal", "flushed", true, true},
-		{"write", "charged_interruption", "write_failed", true, true},
-		{"cancel", "charged_interruption", "cancelled", true, true},
-		{"flush", "charged_interruption", "flush_failed", true, true},
-		{"early", "interrupted", "write_failed", false, false},
-		{"eof", "charged_interruption", "incomplete", false, true},
+		{"ok", "", "normal", "flushed", "", complete, true, false},
+		{"write", "write", "charged_interruption", "write_failed", "write_failed", complete, true, false},
+		{"cancel", "cancel", "charged_interruption", "cancelled", "cancelled", complete, true, false},
+		{"flush", "flush", "charged_interruption", "flush_failed", "flush_failed", complete, true, false},
+		{"early", "early", "interrupted", "write_failed", "write_failed", complete, false, false},
+		{"eof", "", "charged_interruption", "incomplete", "missing_terminal_event", complete[:3], true, false},
+		{"waived_write", "write", "refusal", "write_failed", "claude_stop_reason=refusal", refused, false, true},
+		{"waived_flush", "flush", "refusal", "flush_failed", "claude_stop_reason=refusal", refused, false, true},
+		{"waived_cancel", "cancel", "refusal", "cancelled", "claude_stop_reason=refusal", refused, false, true},
+		{"partial_refusal", "write", "refusal", "write_failed", "claude_stop_reason=refusal", []string{start, text, strings.Replace(deny, `tokens":0`, `tokens":5`, 1), stop}, true, false},
+		{"review_flush", "flush", "review", "flush_failed", "claude_stop_reason=refusal", []string{start, strings.Replace(deny, "general_harms", "frontier_llm", 1), stop}, true, false},
+		{"input_only", "", "charged_interruption", "incomplete", "missing_final_usage", []string{start, text, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":77}}`, stop}, true, false},
+		{"explicit_error", "", "failure", "incomplete", "overloaded_error", []string{start, fail}, false, false},
+		{"error_after_usage", "", "failure", "incomplete", "overloaded_error", []string{start, text, delta, fail}, true, false},
+		{"stop_only", "", "interrupted", "incomplete", "missing_message_start", []string{stop}, false, false},
+		{"no_start", "", "interrupted", "incomplete", "missing_message_start", []string{delta, stop}, false, false},
+		{"no_delta", "", "interrupted", "incomplete", "missing_terminal_delta", []string{start, text, stop}, false, false},
+		{"no_usage", "", "interrupted", "incomplete", "missing_final_usage", []string{start, text, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, stop}, false, false},
 	} {
-		t.Run(tc.mode, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newRelayHarness(t)
 			require.NoError(t, model.DB.AutoMigrate(&model.RequestEvidence{}))
 			handler := h.gateway.Config.Handler
@@ -1657,28 +1697,33 @@ func TestNativeStreamDelivery(t *testing.T) {
 			h.install(t, ch)
 			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				emit := func(s string) { _, _ = io.WriteString(w, "data: "+s+"\n\n") }
-				emit(`{"type":"message_start","message":{"id":"msg_fixture","model":"claude-opus-4-6","usage":{"input_tokens":77,"output_tokens":1}}}`)
-				emit(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"private-answer"}}`)
-				emit(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`)
-				if tc.mode != "eof" {
-					emit(`{"type":"message_stop"}`)
+				for _, frame := range tc.frames {
+					_, _ = io.WriteString(w, "data: "+frame+"\n\n")
 				}
 			}
 			res := h.sendWithHeaders(t, "/v1/messages", `{"model":"claude-opus-4-6","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hello"}]}`, http.Header{"Authorization": {"Bearer " + relayTestToken}, "Content-Type": {"application/json"}, "Anthropic-Version": {"2023-06-01"}})
 			h.waitIdle(t)
-			require.Equal(t, 200, res.status)
 			require.Len(t, h.upstream.captured(), 1)
-			state := gjson.Get(res.log.Other, "stream_status.response_status").Str
 			assert.Equal(t, tc.charged, res.quota > 0)
-			if tc.charged && tc.mode != "ok" {
-				assert.Equal(t, "failed", state)
+			if tc.name == "input_only" {
+				assert.Equal(t, 77, res.log.PromptTokens)
+				assert.Zero(t, res.log.CompletionTokens)
 			}
-			if tc.mode == "ok" {
-				assert.Equal(t, "completed", state)
+			if tc.charged || tc.waived {
+				assert.Positive(t, res.log.Id)
+				assert.Equal(t, res.quota, res.log.Quota)
+				state := gjson.Get(res.log.Other, "stream_status.response_status").Str
+				if tc.name == "ok" {
+					assert.Equal(t, "completed", state)
+				} else {
+					assert.Equal(t, "failed", state)
+				}
+			} else {
+				assert.Zero(t, res.log.Id)
+			}
+			if tc.name == "ok" {
 				assert.Contains(t, res.body, "event: message_stop")
-			}
-			if tc.mode == "write" || tc.mode == "early" {
+			} else if tc.mode != "flush" {
 				assert.NotContains(t, res.body, "event: message_stop")
 			}
 			var e model.RequestEvidence
@@ -1686,24 +1731,37 @@ func TestNativeStreamDelivery(t *testing.T) {
 			assert.Equal(t, tc.result, e.Result)
 			detail, err := codec.Open(e)
 			require.NoError(t, err)
+			assert.Equal(t, tc.reason, detail.Reason)
+			assert.Equal(t, tc.waived, detail.Waived)
+			require.NotNil(t, detail.Delivery)
+			trace := detail.Delivery
+			assert.Equal(t, tc.stage, trace.Gateway)
+			assert.Equal(t, tc.mode != "early" && tc.frames[len(tc.frames)-1] == stop, trace.UpstreamStop)
+			assert.Equal(t, tc.mode == "cancel", trace.Disconnected)
+			if slices.Contains(tc.frames, text) {
+				require.NotNil(t, trace.FirstTextMS)
+				assert.LessOrEqual(t, *trace.FirstFrameMS, *trace.FirstTextMS)
+				assert.LessOrEqual(t, *trace.FirstTextMS, *trace.LastFrameMS)
+			} else {
+				assert.Nil(t, trace.FirstTextMS)
+			}
 			raw, err := common.Marshal(detail)
 			require.NoError(t, err)
 			assert.NotContains(t, string(raw), "private-answer")
-			trace := gjson.GetBytes(raw, "delivery")
-			assert.Equal(t, tc.stage, trace.Get("gateway").Str)
-			assert.Equal(t, tc.stop, trace.Get("upstream_stop").Bool())
-			assert.Equal(t, tc.mode == "cancel", trace.Get("disconnected").Bool())
-			assert.True(t, trace.Get("first_text_ms").Exists())
-			assert.LessOrEqual(t, trace.Get("first_frame_ms").Int(), trace.Get("first_text_ms").Int())
-			assert.LessOrEqual(t, trace.Get("first_text_ms").Int(), trace.Get("last_frame_ms").Int())
 			assert.NotContains(t, res.log.Other, "private-answer")
-			if tc.mode == "cancel" || tc.mode == "write" || tc.mode == "flush" {
+			if tc.mode != "" {
 				assert.NotContains(t, res.body, "event: error")
 			}
-			if tc.charged && tc.mode != "ok" {
-				rows, err := model.ListEvidence("charged_interruption", "", h.tokenID, 0, common.RoleRootUser)
+			for filter, want := range map[string]bool{
+				"refusal":              tc.result == "refusal" || tc.result == "review",
+				"review":               tc.result == "review",
+				"interrupted":          tc.name != "ok" && tc.name != "explicit_error",
+				"charged_interruption": tc.charged && tc.name != "ok",
+				"failure":              tc.result == "failure",
+			} {
+				rows, err := model.ListEvidence(filter, "", h.tokenID, 0, common.RoleRootUser)
 				require.NoError(t, err)
-				require.Len(t, rows, 1)
+				assert.Equal(t, want, len(rows) == 1, filter)
 			}
 		})
 	}

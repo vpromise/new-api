@@ -126,7 +126,8 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
     model: 'test-model',
     route: '/v1/messages',
     status: 200,
-    result: 'charged_interruption',
+    result: 'review',
+    interruption: 'charged_interruption',
     input: 42,
     output: 0,
   }
@@ -146,7 +147,7 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
               max_gap_ms: 451,
               last_frame_ms: 500,
             },
-            waived: true,
+            waived: false,
             attempts: [
               { sequence: 1, channel: 4, id: 'proxy-77', status: 200 },
             ],
@@ -171,6 +172,8 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
       await screen.findByRole('button', { name: 'Charged interruption' })
     )
     const expand = await screen.findByRole('button', { name: 'View evidence' })
+    expect(screen.getAllByText('Priority review')).toHaveLength(2)
+    expect(screen.getAllByText('Charged interruption')).toHaveLength(2)
     expect(expand).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('proxy-77')).toBeNull()
     expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()

@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "上游錯誤",
+    "Missing message start": "缺少訊息開始幀",
+    "Missing final message delta": "缺少訊息結束原因幀",
+    "Missing final usage": "缺少最終用量",
     "Charged interruption": "斷流已扣費",
     "Flushed by gateway": "閘道已寫出",
     "Write failed": "寫入失敗",

@@ -25,14 +25,16 @@ import (
 // StreamDelivery describes the gateway boundary. A successful flush is not
 // an acknowledgement by the final client behind a reverse proxy.
 type StreamDelivery struct {
-	UpstreamStop bool   `json:"upstream_stop"`
-	Gateway      string `json:"gateway"`
-	Disconnected bool   `json:"disconnected"`
-	FirstFrameMS *int64 `json:"first_frame_ms,omitempty"`
-	FirstTextMS  *int64 `json:"first_text_ms,omitempty"`
-	LastFrameMS  *int64 `json:"last_frame_ms,omitempty"`
-	MaxGapMS     int64  `json:"max_gap_ms"`
-	Display      string `json:"display,omitempty"`
+	UpstreamError bool   `json:"upstream_error,omitempty"`
+	ProtocolError string `json:"protocol_error,omitempty"`
+	UpstreamStop  bool   `json:"upstream_stop"`
+	Gateway       string `json:"gateway"`
+	Disconnected  bool   `json:"disconnected"`
+	FirstFrameMS  *int64 `json:"first_frame_ms,omitempty"`
+	FirstTextMS   *int64 `json:"first_text_ms,omitempty"`
+	LastFrameMS   *int64 `json:"last_frame_ms,omitempty"`
+	MaxGapMS      int64  `json:"max_gap_ms"`
+	Display       string `json:"display,omitempty"`
 }
 
 type EvidenceDetail struct {
@@ -209,13 +211,23 @@ func classifyEvidence(c *gin.Context, e *model.RequestEvidence, d *EvidenceDetai
 		case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "OTHER":
 			d.Category = category
 		}
+	case d.Delivery != nil && d.Delivery.UpstreamError:
+		e.Result = "failure"
+		d.Reason = c.GetString("evidence_error")
+		if d.Reason == "" {
+			d.Reason = "upstream_error"
+		}
 	case d.Delivery != nil && d.Delivery.Gateway != "flushed":
 		e.Result = "interrupted"
 		d.Reason = d.Delivery.Gateway
-		if d.Delivery.Gateway == "incomplete" {
-			d.Reason = "missing_terminal_event"
-			if code := c.GetString("evidence_error"); code != "" {
-				d.Reason = code
+		if d.Delivery.ProtocolError != "" {
+			d.Reason = d.Delivery.ProtocolError
+		} else if d.Reason == "incomplete" {
+			switch d.End {
+			case "timeout", "client_gone", "scanner_error", "ping_fail":
+				d.Reason = d.End
+			default:
+				d.Reason = "missing_terminal_event"
 			}
 		}
 	case d.End == "client_gone" || d.End == "timeout" || stream.Get("response_status").Str == "cancelled" || terminal.Response == relaycommon.ResponseOutcomeCancelled:
@@ -231,8 +243,15 @@ func classifyEvidence(c *gin.Context, e *model.RequestEvidence, d *EvidenceDetai
 	case !d.Prewarm && (e.Route == "/v1/messages" || e.Route == "/v1/responses" || strings.HasSuffix(e.Route, "/completions")) && (e.Output == nil || *e.Output == 0):
 		e.Result = "zero"
 	}
-	if e.Result == "interrupted" && d.Quota != nil && *d.Quota > 0 {
+	charged := d.Quota != nil && *d.Quota > 0
+	if e.Result == "interrupted" && charged {
 		e.Result = "charged_interruption"
+	}
+	if d.Delivery != nil && d.Delivery.Gateway != "flushed" && (e.Result == "refusal" || e.Result == "review" || e.Result == "failure" && charged) {
+		e.Interruption = "interrupted"
+		if charged {
+			e.Interruption = "charged_interruption"
+		}
 	}
 }
 func isPolicyCode(code string) bool {

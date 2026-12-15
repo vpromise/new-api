@@ -25,7 +25,9 @@ type RequestEvidence struct {
 	Result    string `json:"result" gorm:"type:varchar(24);index;index:idx_evidence_recent,priority:2"`
 	Input     *int   `json:"input"`
 	Output    *int   `json:"output"`
-	Sealed    string `json:"-" gorm:"type:text"`
+	// Preserve refusal/review as the primary result even when delivery also failed.
+	Interruption string `json:"interruption,omitempty" gorm:"type:varchar(24)"`
+	Sealed       string `json:"-" gorm:"type:text"`
 }
 
 // Serialize refusal decisions per token. SQLite acquires its write lock
@@ -81,8 +83,11 @@ func ListEvidence(result, requestID string, token int, before int64, role int) (
 	case "refusal":
 		q = q.Where("result IN ?", []string{"refusal", "review"})
 	case "interrupted":
-		q = q.Where("result IN ?", []string{"interrupted", "charged_interruption"})
-	case "review", "zero", "charged_interruption", "failure", "normal":
+		kinds := []string{"interrupted", "charged_interruption"}
+		q = q.Where("(result IN ? OR interruption IN ?)", kinds, kinds)
+	case "charged_interruption":
+		q = q.Where("(result = ? OR interruption = ?)", result, result)
+	case "review", "zero", "failure", "normal":
 		q = q.Where("result = ?", result)
 	case "":
 	default:
@@ -144,12 +149,15 @@ func AttachEvidenceResults(logs []*Log, role int) error {
 		return nil
 	}
 	var results []RequestEvidence
-	if err := VisibleEvidence(role).Select("request_id", "result").Where("request_id IN ?", ids).Find(&results).Error; err != nil {
+	if err := VisibleEvidence(role).Select("request_id", "result", "interruption").Where("request_id IN ?", ids).Find(&results).Error; err != nil {
 		return err
 	}
 	byID := make(map[string]string, len(results))
 	for _, item := range results {
 		byID[item.RequestID] = item.Result
+		if item.Interruption == "charged_interruption" {
+			byID[item.RequestID] = item.Interruption
+		}
 	}
 	for _, entry := range logs {
 		if entry.Type == LogTypeConsume {

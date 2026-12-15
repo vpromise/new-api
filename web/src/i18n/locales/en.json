@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "Upstream error",
+    "Missing message start": "Missing message start",
+    "Missing final message delta": "Missing final message delta",
+    "Missing final usage": "Missing final usage",
     "Charged interruption": "Charged interruption",
     "Flushed by gateway": "Flushed by gateway",
     "Write failed": "Write failed",

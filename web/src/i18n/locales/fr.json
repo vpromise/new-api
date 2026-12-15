@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Upstream error": "Erreur en amont",
+    "Missing message start": "Début du message absent",
+    "Missing final message delta": "Dernière mise à jour du message absente",
+    "Missing final usage": "Consommation finale absente",
     "Charged interruption": "Interruption facturée",
     "Flushed by gateway": "Envoi effectué par la passerelle",
     "Write failed": "Échec de l’écriture",

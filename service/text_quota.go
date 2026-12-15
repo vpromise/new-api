@@ -410,12 +410,9 @@ func waiveClaudeRefusal(info *relaycommon.RelayInfo, usage *dto.Usage, summary *
 		usage.UsageSource != dto.BillingUsageSourceClaudeMessages || usage.CompletionTokens != 0 || usage.OutputTokens != 0 {
 		return false
 	}
-	if info.IsStream {
-		status := info.StreamStatus.OutcomeSnapshot()
-		if status.Response != relaycommon.ResponseOutcomeCompleted || status.HasErrors || !info.StreamStatus.IsNormalEnd() {
-			return false
-		}
-	}
+	// For a stream ConfirmedBeforeOutput is reached only after observing
+	// the valid upstream message_stop. A downstream write or flush failure
+	// must not turn that independently verified refusal into a charge.
 	return true
 }
 

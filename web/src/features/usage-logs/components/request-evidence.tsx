@@ -75,11 +75,14 @@ type Entry = {
   model: string
   status: number
   result: Result
+  interruption?: 'interrupted' | 'charged_interruption'
   input: number | null
   output: number | null
 }
 type Delivery = {
   upstream_stop: boolean
+  upstream_error?: boolean
+  protocol_error?: string
   disconnected: boolean
   gateway:
     | 'flushed'
@@ -155,7 +158,12 @@ function DeliveryFields(props: { delivery: Delivery }) {
     write_failed: t('Write failed'),
     flush_failed: t('Flush failed'),
     cancelled: t('Cancelled'),
-    incomplete: t('Interrupted'),
+    incomplete: d.upstream_error ? t('Upstream error') : t('Interrupted'),
+  }
+  const protocolErrors: Record<string, string> = {
+    missing_message_start: t('Missing message start'),
+    missing_terminal_delta: t('Missing final message delta'),
+    missing_final_usage: t('Missing final usage'),
   }
   const ms = (n?: number) => (n == null ? '—' : `${formatNumber(n, locale)} ms`)
   return (
@@ -172,6 +180,12 @@ function DeliveryFields(props: { delivery: Delivery }) {
         label={t('Disconnect detected')}
         value={d.disconnected ? t('Yes') : t('No')}
       />
+      {d.protocol_error && (
+        <DetailRow
+          label={t('Upstream error')}
+          value={protocolErrors[d.protocol_error] ?? t('Unknown')}
+        />
+      )}
       {d.display && (
         <DetailRow label={t('Thinking display')} value={d.display} />
       )}
@@ -251,6 +265,7 @@ function EvidenceItem(props: { entry: Entry }) {
     <div className='flex flex-col gap-2 border-b py-3'>
       <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
         <EvidenceBadge result={e.result} />
+        {e.interruption && <EvidenceBadge result={e.interruption} />}
         <span>{formatTimestampToDate(e.created_at)}</span>
         <span>
           {t('User')} #{e.user_id} · {t('Key')} #{e.token_id}

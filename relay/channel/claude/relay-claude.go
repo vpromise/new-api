@@ -115,11 +115,26 @@ func handleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
+		if reported != nil && reported.delivery != nil {
+			reported.delivery.UpstreamError = true
+		}
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	rawUsage := mergeClaudeStreamCounters(info, &claudeResponse, data, claudeInfo.Usage)
 	if reported != nil {
 		reported.observe(&claudeResponse, rawUsage)
+		if claudeResponse.Type == "message_stop" && reported.delivery != nil {
+			// Do not forward a successful terminator or estimate a missing delta.
+			if reason := reported.incompleteReason(); reason != "" {
+				reported.delivery.ProtocolError = reason
+				// Do not promote an input-only report on EOF or a downstream
+				// write error. Only message_stop confirms the end of this turn.
+				if reason == "missing_final_usage" {
+					reported.confirmed = reported.inputOnly
+				}
+				return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayClaudeStreamMalformed)), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+		}
 		switch claudeResponse.Type {
 		case "content_block_start":
 			reported.toolID = ""
@@ -444,6 +459,9 @@ func applyClaudeCacheUsage(dst *dto.Usage, src *dto.ClaudeUsage) {
 
 // Track only confirmed terminal usage for an interrupted native stream.
 type nativeStreamUsage struct {
+	started              bool
+	terminalDelta        bool
+	finalOutput          bool
 	delivery             *service.StreamDelivery
 	receivedAt           time.Time
 	toolID               string
@@ -451,32 +469,70 @@ type nativeStreamUsage struct {
 	signatures           *thinkingSignatureStream
 	thinking             *dto.ClaudeOutputTokensDetails
 	confirmed            *dto.Usage
+	inputOnly            *dto.Usage
 	needsBillingSnapshot bool
+}
+
+func (u *nativeStreamUsage) incompleteReason() string {
+	switch {
+	case !u.started:
+		return "missing_message_start"
+	case !u.terminalDelta:
+		return "missing_terminal_delta"
+	case !u.finalOutput:
+		return "missing_final_usage"
+	default:
+		return ""
+	}
 }
 
 func (u *nativeStreamUsage) observe(event *dto.ClaudeResponse, raw ojson.Result) {
 	switch event.Type {
 	case "message_start":
-		*u = nativeStreamUsage{signatures: u.signatures, delivery: u.delivery, receivedAt: u.receivedAt}
+		*u = nativeStreamUsage{started: event.Message != nil, signatures: u.signatures, delivery: u.delivery, receivedAt: u.receivedAt}
 		if event.Message != nil && event.Message.Usage != nil {
 			u.thinking = event.Message.Usage.OutputTokensDetails
 			u.needsBillingSnapshot = event.Message.Usage.BillingUsage != nil
 		}
 	case "message_delta":
+		if !u.started {
+			return
+		}
+		stopping := event.Delta != nil && event.Delta.StopReason != nil && *event.Delta.StopReason != ""
+		if stopping || event.Usage != nil {
+			u.confirmed, u.inputOnly = nil, nil
+		}
+		if stopping {
+			u.terminalDelta = true
+			u.finalOutput = false
+		}
 		if event.Usage == nil {
 			return
 		}
-		u.confirmed = nil
 		// A provider billing snapshot belongs to its own event. Once the
 		// stream uses these snapshots, require one on the stopping delta.
 		u.needsBillingSnapshot = u.needsBillingSnapshot || event.Usage.BillingUsage != nil
 		if event.Usage.OutputTokensDetails != nil {
 			u.thinking = event.Usage.OutputTokensDetails
 		}
-		if event.Delta == nil || event.Delta.StopReason == nil || *event.Delta.StopReason == "" {
+		if !stopping {
 			return
 		}
-		if output := raw.Get("output_tokens"); output.Type != ojson.Number || output.Int() != int64(event.Usage.OutputTokens) {
+		output := raw.Get("output_tokens")
+		u.finalOutput = output.Type == ojson.Number && output.Int() >= 0 && output.Int() == int64(event.Usage.OutputTokens)
+		if !u.finalOutput {
+			// A final delta may explicitly report just the input. Retain only that
+			// measured usage, never a starting output placeholder or a local estimate.
+			input := raw.Get("input_tokens")
+			if output.Exists() || input.Type != ojson.Number || input.Int() <= 0 || input.Int() != int64(event.Usage.InputTokens) || u.needsBillingSnapshot {
+				return
+			}
+			snapshot := *event.Usage
+			snapshot.OutputTokens = 0
+			snapshot.OutputTokensDetails = nil
+			if billing := dto.NewClaudeMessagesBillingUsage(&snapshot); billing != nil {
+				u.inputOnly, _ = billing.CanonicalUsage()
+			}
 			return
 		}
 		billing := event.Usage.BillingUsage
