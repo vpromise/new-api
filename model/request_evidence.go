@@ -28,10 +28,35 @@ type RequestEvidence struct {
 	Sealed    string `json:"-" gorm:"type:text"`
 }
 
-func (e *RequestEvidence) PriorRefusals() (int64, error) {
-	var count int64
-	err := DB.Model(&RequestEvidence{}).Where("token_id = ? AND result IN ? AND created_at >= ?", e.TokenID, []string{"refusal", "review"}, e.CreatedAt-600).Count(&count).Error
-	return count, err
+// Serialize refusal decisions per token. SQLite acquires its write lock
+// on INSERT, before checking the ten-minute window. Other requests never
+// contend on the token row for evidence processing.
+func (e *RequestEvidence) Store() error {
+	if e.TokenID <= 0 || (e.Result != "refusal" && e.Result != "review") {
+		return DB.Create(e).Error
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			var token Token
+			if err := lockForUpdate(tx).Unscoped().Select("id").Where("id = ?", e.TokenID).Limit(1).Find(&token).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Create(e).Error; err != nil {
+			return err
+		}
+		if e.Result == "review" {
+			return nil
+		}
+		var count int64
+		if err := tx.Model(&RequestEvidence{}).Where("token_id = ? AND result IN ? AND created_at >= ?", e.TokenID, []string{"refusal", "review"}, e.CreatedAt-600).Count(&count).Error; err != nil {
+			return err
+		}
+		if count < 3 {
+			return nil
+		}
+		return tx.Model(e).Update("result", "review").Error
+	})
 }
 
 func VisibleEvidence(role int) *gorm.DB {
@@ -45,6 +70,8 @@ func VisibleEvidence(role int) *gorm.DB {
 	return q.Where("user_id IN (?)", DB.Model(&User{}).Select("id").Where("role < ?", common.RoleRootUser))
 }
 
+var ErrInvalidEvidenceResult = errors.New("invalid result")
+
 func ListEvidence(result, requestID string, token int, before int64, role int) ([]RequestEvidence, error) {
 	var rows []RequestEvidence
 	q := VisibleEvidence(role).Omit("sealed")
@@ -57,7 +84,7 @@ func ListEvidence(result, requestID string, token int, before int64, role int) (
 		q = q.Where("result = ?", result)
 	case "":
 	default:
-		return nil, errors.New("invalid result")
+		return nil, ErrInvalidEvidenceResult
 	}
 	if requestID != "" {
 		q = q.Where("request_id = ?", requestID)
@@ -95,7 +122,7 @@ func StartEvidenceCleanup() {
 	go func() {
 		for {
 			if err := ExpireEvidence(time.Now()); err != nil {
-				common.SysError("request evidence expiration failed")
+				common.SysError(common.LogText("request evidence expiration failed"))
 			}
 			time.Sleep(time.Hour)
 		}
@@ -104,10 +131,10 @@ func StartEvidenceCleanup() {
 
 // AttachEvidenceResults uses one indexed lookup for the current admin page.
 // No extra data is loaded on the self, token or export paths.
-func AttachEvidenceResults(logs []*Log) error {
+func AttachEvidenceResults(logs []*Log, role int) error {
 	ids := make([]string, 0, len(logs))
 	for _, entry := range logs {
-		if entry.RequestId != "" {
+		if entry.Type == LogTypeConsume && entry.RequestId != "" {
 			ids = append(ids, entry.RequestId)
 		}
 	}
@@ -115,7 +142,7 @@ func AttachEvidenceResults(logs []*Log) error {
 		return nil
 	}
 	var results []RequestEvidence
-	if err := DB.Select("request_id", "result").Where("request_id IN ? AND created_at >= ?", ids, time.Now().Add(-EvidenceWindow).Unix()).Find(&results).Error; err != nil {
+	if err := VisibleEvidence(role).Select("request_id", "result").Where("request_id IN ?", ids).Find(&results).Error; err != nil {
 		return err
 	}
 	byID := make(map[string]string, len(results))
@@ -123,7 +150,9 @@ func AttachEvidenceResults(logs []*Log) error {
 		byID[item.RequestID] = item.Result
 	}
 	for _, entry := range logs {
-		entry.Risk = byID[entry.RequestId]
+		if entry.Type == LogTypeConsume {
+			entry.Risk = byID[entry.RequestId]
+		}
 	}
 	return nil
 }

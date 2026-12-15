@@ -69,7 +69,12 @@ import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatTokens,
+  formatUseTime,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
@@ -713,6 +718,16 @@ export function DetailsDialog(props: DetailsDialogProps) {
       <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
+          {props.isAdmin && props.log.type === 2 && (
+            <>
+              <DetailRow
+                label={t('Time')}
+                value={formatTimestampToDate(props.log.created_at)}
+              />
+              <DetailRow label={t('User')} value={`#${props.log.user_id}`} />
+              <DetailRow label={t('Key')} value={`#${props.log.token_id}`} />
+            </>
+          )}
           {props.log.request_id && (
             <DetailRow
               label={t('Request ID')}

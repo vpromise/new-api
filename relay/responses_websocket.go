@@ -117,6 +117,8 @@ type responsesWSSession struct {
 
 	// These fields belong to the serial request worker and describe the actual
 	// established connection. Per-request token/user data is never stored here.
+	createPrefix    string
+	sentCreates     uint64
 	lastResponseID  string
 	lockedModel     string
 	lockedChannelID int
@@ -233,6 +235,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
 		c.Request.ContentLength = int64(len(create.Body))
+		c.Set("responses_prewarm", string(bytes.TrimSpace(create.Generate)) == "false")
 		callErr := s.runCall(c, state, create)
 		upstreamURLs = common.UpstreamAddresses(c)
 		return callErr
@@ -375,6 +378,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
+			s.createPrefix = c.GetString("proxy_create_prefix")
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
 			s.lockedRoute, _ = connectionOtherSettings(c, channel).AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
@@ -399,6 +403,15 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr != nil {
 			return apiErr
 		}
+	}
+
+	// Count only creates actually sent over this connection. Local rejections
+	// and control frames must not advance the proxy's per-turn sequence.
+	if s.createPrefix != "" {
+		s.sentCreates++
+		trace := fmt.Sprintf("%s%d", s.createPrefix, s.sentCreates)
+		c.Set(common.UpstreamRequestIdKey, trace)
+		service.RecordEvidenceAttempt(c, trace, http.StatusSwitchingProtocols)
 	}
 
 	// The request plugins' reply check reads the text of the response before
@@ -505,6 +518,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						continue
 					}
+					service.ObserveOpenAIRefusal(c, incoming.body, event.Type)
 					if accepted {
 						if rejection.Error != nil {
 							code := ""
@@ -513,7 +527,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 							}
 							info.StreamStatus.MarkFailed(code, rejection.Error.Type, rejection.Status)
 						}
-						service.ObserveOpenAIRefusal(c, incoming.body, event.ResponsesStreamResponse.Type)
 						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 						s.lastResponseID = responseID

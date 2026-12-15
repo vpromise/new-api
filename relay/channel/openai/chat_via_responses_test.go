@@ -333,3 +333,25 @@ func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 		offset += idx + len(part)
 	}
 }
+
+func TestConvertedChatRefusalObserved(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, stream := range []bool{false, true} {
+		body := `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","refusal":"private"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
+		if stream {
+			body = "data: " + `{"id":"chatcmpl_1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","refusal":"private"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}` + "\n\ndata: [DONE]\n\n"
+		}
+		c, _, resp, info := newResponsesChatTestContext(t, body, stream)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		if stream {
+			_, err := OaiChatToResponsesStreamHandler(c, info, resp)
+			require.Nil(t, err)
+		} else {
+			_, err := OaiChatToResponsesHandler(c, info, resp)
+			require.Nil(t, err)
+		}
+		assert.Equal(t, "openai_refusal", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+	}
+}

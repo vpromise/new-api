@@ -2,32 +2,34 @@ package router
 
 import (
 	"fmt"
-	"github.com/QuantumNous/new-api/controller"
-	"github.com/QuantumNous/new-api/service"
-	"github.com/glebarez/sqlite"
-	"gorm.io/driver/mysql"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestClaudeCountTokensUsesNativeChannelWithoutChargingQuota(t *testing.T) {
@@ -1323,6 +1325,8 @@ func TestEvidenceCapture(t *testing.T) {
 		detail, err := codec.Open(e)
 		require.NoError(t, err)
 		assert.Equal(t, tc.category, detail.Category)
+		require.NotNil(t, detail.Quota)
+		assert.Equal(t, res.log.Quota, *detail.Quota)
 		assert.Len(t, detail.BodyMAC, 64)
 		require.Len(t, detail.Attempts, 1)
 		assert.Equal(t, "trace-123", detail.Attempts[0].ID)
@@ -1339,6 +1343,12 @@ func TestEvidenceCapture(t *testing.T) {
 	require.Len(t, failures, 1)
 	assert.Nil(t, failures[0].Output)
 	assert.Empty(t, failures[0].Sealed)
+	invalid := httptest.NewRecorder()
+	ic, _ := gin.CreateTestContext(invalid)
+	ic.Request = httptest.NewRequest("GET", "/api/log/evidence/?token_id=0", nil)
+	ic.Set("role", common.RoleRootUser)
+	controller.EvidenceIndex(ic)
+	assert.Equal(t, 400, invalid.Code)
 	var count int64
 	require.NoError(t, model.VisibleEvidence(common.RoleCommonUser).Count(&count).Error)
 	assert.Zero(t, count)
@@ -1359,8 +1369,48 @@ func TestEvidenceCapture(t *testing.T) {
 	assert.Equal(t, "cyber", gjson.Get(w.Body.String(), "data.category").Str)
 	var audit model.AuditLog
 	require.NoError(t, model.DB.Where("action = ?", "request_evidence.read").First(&audit).Error)
+	entries := []*model.Log{{Type: model.LogTypeError, RequestId: audit.Content}, {Type: model.LogTypeConsume, RequestId: audit.Content}}
+	require.NoError(t, model.AttachEvidenceResults(entries, common.RoleRootUser))
+	assert.Empty(t, entries[0].Risk)
+	assert.Equal(t, "refusal", entries[1].Risk)
 	assert.True(t, audit.Success)
 	assert.NotContains(t, audit.Content, "private-")
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest("GET", "/api/log/?request_id="+audit.Content, nil)
+		ctx.Set("id", 42)
+		ctx.Set("role", role)
+		controller.GetAllLogs(ctx)
+		require.Equal(t, 200, rec.Code)
+		require.Equal(t, audit.Content, gjson.Get(rec.Body.String(), "data.items.0.request_id").Str)
+		assert.Equal(t, role == common.RoleRootUser, gjson.Get(rec.Body.String(), "data.items.0.risk").Exists())
+	}
+	require.NoError(t, model.DB.Model(&model.RequestEvidence{}).Where("id = 1").Update("sealed", "invalid").Error)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = c.Request
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Set("id", h.userID)
+	ctx.Params = c.Params
+	controller.EvidenceDetail(ctx)
+	require.Equal(t, 500, rec.Code)
+	var denied model.AuditLog
+	require.NoError(t, model.DB.Where("action = ?", "request_evidence.read").Last(&denied).Error)
+	assert.False(t, denied.Success)
+	assert.Equal(t, 500, denied.Status)
+	req, err := http.NewRequest("GET", h.gateway.URL+"/v1/models", nil)
+	require.NoError(t, err)
+	req.Header = headers.Clone()
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	res.Body.Close()
+	h.waitIdle(t)
+	var event model.RequestEvidence
+	require.NoError(t, model.DB.Where("request_id = ?", res.Header.Get(common.RequestIdKey)).First(&event).Error)
+	assert.Equal(t, "/v1/models", event.Route)
+	assert.Equal(t, res.StatusCode, event.Status)
+	assert.Nil(t, event.Output)
 }
 
 func TestEvidenceStorage(t *testing.T) {
@@ -1385,8 +1435,17 @@ func TestEvidenceStorage(t *testing.T) {
 			require.NoError(t, err)
 			sql, err := db.DB()
 			require.NoError(t, err)
-			sql.SetMaxOpenConns(1)
+			if kind == "sqlite" {
+				sql.SetMaxOpenConns(1)
+			} else {
+				sql.SetMaxOpenConns(4)
+			}
 			defer sql.Close()
+			defer common.SetMainDatabaseType(common.MainDatabaseType())
+			common.SetMainDatabaseType(common.DatabaseType(kind))
+			require.NoError(t, db.AutoMigrate(&model.Token{}))
+			key := model.Token{Key: common.NewRequestId(), UserId: 1}
+			require.NoError(t, db.Create(&key).Error)
 			previous := model.DB
 			model.DB = db
 			defer func() { model.DB = previous }()
@@ -1425,6 +1484,30 @@ func TestEvidenceStorage(t *testing.T) {
 					assert.Equal(t, "preserved", log.Content)
 					assert.True(t, db.Migrator().HasIndex(&model.Log{}, "idx_logs_request_id"))
 				}
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				errs := make(chan error, 4)
+				for i := range 4 {
+					wg.Go(func() {
+						<-start
+						record := model.RequestEvidence{RequestID: fmt.Sprintf("concurrent-%d", i), TokenID: key.Id, CreatedAt: now.Unix(), Result: "refusal"}
+						errs <- record.Store()
+					})
+				}
+				close(start)
+				wg.Wait()
+				close(errs)
+				for err := range errs {
+					require.NoError(t, err)
+				}
+				priority, err := model.ListEvidence("review", "", key.Id, 0, common.RoleRootUser)
+				require.NoError(t, err)
+				require.Len(t, priority, 2)
+				all, err := model.ListEvidence("refusal", "", key.Id, 0, common.RoleRootUser)
+				require.NoError(t, err)
+				require.Len(t, all, 4)
+				assert.Equal(t, all[0].ID, priority[0].ID)
+				assert.Equal(t, all[1].ID, priority[1].ID)
 				require.NoError(t, db.Migrator().DropTable(&model.RequestEvidence{}))
 			}
 		})
@@ -1438,11 +1521,67 @@ func TestEvidenceOnlyUsesExplicitOpenAIRefusals(t *testing.T) {
 		{"chat", `{"choices":[{"finish_reason":"content_filter"}]}`, "openai_finish_reason=content_filter"},
 		{"", `{"output":[{"content":[{"type":"refusal"}]}]}`, "openai_refusal"},
 		{"response.completed", `{"response":{"output":[{"content":[{"type":"refusal"}]}]}}`, "openai_refusal"},
+		{"error", `{"code":"content_policy_violation"}`, "content_policy_violation"},
+		{"response.error", `{"error":{"code":"content_filter"}}`, "content_policy_violation"},
+		{"response.output_item.done", `{"item":{"type":"message","content":[{"type":"refusal"}]}}`, "openai_refusal"},
 		{"response.refusal.delta", `{"delta":"denied"}`, "openai_refusal"},
 		{"response.failed", `{"response":{"error":{"code":"content_policy_violation"}}}`, "content_policy_violation"},
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		service.ObserveOpenAIRefusal(c, []byte(tc.body), tc.event)
 		assert.Equal(t, tc.reason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+	}
+}
+
+func TestEvidenceStreamOutcomes(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestEvidence{}))
+	codec, err := service.NewEvidenceCodec([]byte(strings.Repeat("k", 32)))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		output int
+		want   string
+	}{
+		{"eof", 12, "interrupted"}, {"complete", 12, "normal"}, {"client_gone", 0, "interrupted"}, {"cancelled", 12, "interrupted"}, {"prewarm", 0, "normal"}, {"failed", 0, "failure"}, {"policy", 12, "refusal"}, {"gemini", 0, "refusal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := gin.New()
+			engine.POST("/v1/responses", func(c *gin.Context) {
+				c.Set(common.RequestIdKey, tc.name)
+				status := relaycommon.NewStreamStatus()
+				status.RequireTerminal()
+				switch tc.name {
+				case "complete":
+					status.MarkCompleted()
+				case "client_gone":
+					status.SetEndReason(relaycommon.StreamEndReasonClientGone, nil)
+				case "cancelled":
+					status.MarkCancelled()
+				case "prewarm":
+					c.Set("responses_prewarm", true)
+					status.MarkCompleted()
+				case "failed":
+					status.MarkFailed("upstream_error", "", 502)
+				case "policy":
+					status.MarkIncomplete("content_filter")
+				case "gemini":
+					common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_block_reason=SAFETY")
+				}
+				status.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+				other := model.NewLogOther()
+				other.SetAdmin("usage_billing_path", "billing-usage-openai-estimated")
+				common.SetContextKey(c, constant.ContextKeyConsumeLog, &model.RecordConsumeLogParams{CompletionTokens: tc.output, Other: other})
+				require.NoError(t, codec.Record(c, false))
+			})
+			engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/responses", nil))
+			var e model.RequestEvidence
+			require.NoError(t, model.DB.Where("request_id = ?", tc.name).First(&e).Error)
+			assert.Equal(t, tc.want, e.Result)
+			detail, err := codec.Open(e)
+			require.NoError(t, err)
+			assert.True(t, detail.Estimated)
+		})
 	}
 }

@@ -162,12 +162,35 @@ test('alerts open a filtered list and fetch audited details only on expansion', 
     const expand = await screen.findByRole('button', { name: 'View evidence' })
     expect(expand).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('proxy-77')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    await user.type(screen.getByRole('textbox'), '#0')
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid ID')
     await user.click(expand)
     expect(await screen.findByText('proxy-77')).toBeInTheDocument()
     expect(screen.getByText('cyber')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Zero output' }))
     expect(await screen.findByText('No results')).toBeInTheDocument()
     expect(screen.queryByText('proxy-77')).toBeNull()
+  } finally {
+    get.mockRestore()
+  }
+})
+
+test('evidence alerts show unavailable on server-reported errors', async () => {
+  const client = new QueryClient()
+  queryClients.push(client)
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValue({ data: { success: false, message: 'Unavailable' } })
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <RequestEvidence />
+      </QueryClientProvider>
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unavailable')
   } finally {
     get.mockRestore()
   }

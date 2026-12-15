@@ -404,40 +404,20 @@ export function useCommonLogsColumns(
             const log = row.original
             if (!isDisplayableLogType(log.type)) return null
             const other = parseLogOther(log.other)
-            const category =
-              other?.admin_info?.claude_diagnostics?.stop_details?.category
-            let result:
-              | 'normal'
-              | 'review'
-              | 'refusal'
-              | 'failure'
-              | 'interrupted'
-              | 'zero' = 'normal'
-            if (log.risk) result = log.risk
-            else if (other?.admin_info?.reject_reason) {
-              result = ['reasoning_extraction', 'frontier_llm'].includes(
-                category ?? ''
-              )
-                ? 'review'
-                : 'refusal'
-            } else if (
-              log.type === 5 ||
-              other?.stream_status?.response_status === 'failed'
+            // Legacy rows lack the evidence needed to distinguish intentional
+            // warm-ups from unexpected zero output. Never infer from tokens.
+            let result = log.risk
+            if (log.type === 5) result = 'failure'
+            else if (
+              !result &&
+              other?.admin_info?.reject_reason &&
+              other.admin_info.reject_reason !== 'gemini_empty_candidates'
             ) {
-              result = 'failure'
-            } else if (other?.stream_status?.status === 'error') {
+              result = 'refusal'
+            } else if (!result && other?.stream_status?.status === 'error') {
               result = 'interrupted'
-            } else if (
-              log.completion_tokens === 0 &&
-              [
-                '/v1/messages',
-                '/v1/chat/completions',
-                '/v1/responses',
-                '/v1/completions',
-              ].includes(other?.request_path ?? '')
-            ) {
-              result = 'zero'
             }
+            if (!result) return <span aria-label={t('Unknown')}>—</span>
             return (
               <>
                 <Button variant='ghost' size='sm' onClick={() => setOpen(true)}>

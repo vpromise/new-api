@@ -16,19 +16,44 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
+import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { z } from 'zod'
 
 import { Dialog } from '@/components/dialog'
+import { EmptyState } from '@/components/empty-state'
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
-import { formatTimestampToDate } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatNumber,
+  formatTimestampToDate,
+} from '@/lib/format'
+import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { DetailRow, DetailSection } from './dialogs/log-detail-layout'
 
+const evidenceFilter = z.object({
+  query: z
+    .string()
+    .trim()
+    .max(64)
+    .refine(
+      (value) =>
+        !value.startsWith('#') ||
+        (/^#[1-9]\d*$/.test(value) &&
+          Number.isSafeInteger(Number(value.slice(1))))
+    ),
+})
 const results = [
   'refusal',
   'review',
@@ -64,6 +89,7 @@ type Detail = {
   }[]
   body_mac?: string
   bytes: number
+  quota?: number
   waived: boolean
   estimated: boolean
   prewarm: boolean
@@ -101,17 +127,25 @@ export function EvidenceBadge(props: { result: Result }) {
 
 function EvidenceFields(props: { entry: Entry }) {
   const { t } = useTranslation()
+  const viewer = useAuthStore((state) => state.auth.user?.id)
   const { data, isError } = useQuery({
-    queryKey: ['request-evidence-detail', props.entry.id],
+    queryKey: ['request-evidence-detail', viewer, props.entry.id],
     gcTime: 0,
     retry: false,
     refetchOnWindowFocus: false,
     queryFn: async () =>
-      (await api.get<{ data: Detail }>(`/api/log/evidence/${props.entry.id}`))
-        .data.data,
+      requireServerSuccess(
+        (
+          await api.get<{ success: boolean; data: Detail }>(
+            `/api/log/evidence/${props.entry.id}`
+          )
+        ).data
+      ).data,
   })
-  if (isError) return <p role='alert'>{t('Failed to load data')}</p>
-  if (!data) return <p role='status'>{t('Loading...')}</p>
+  if (isError) {
+    return <ErrorState title={t('Failed to load data')} className='min-h-0' />
+  }
+  if (!data) return <LoadingState size='sm' inline message={t('Loading...')} />
   return (
     <DetailSection label={t('Request evidence')}>
       <DetailRow label={t('Request ID')} value={props.entry.request_id} mono />
@@ -121,6 +155,9 @@ function EvidenceFields(props: { entry: Entry }) {
         value={data.reason || data.end || t('Unknown')}
       />
       <DetailRow label={t('Category')} value={data.category || t('Unknown')} />
+      {data.quota != null && (
+        <DetailRow label={t('Cost')} value={formatLogQuota(data.quota)} />
+      )}
       <DetailRow
         label={t('Fee waived')}
         value={data.waived ? t('Yes') : t('No')}
@@ -147,16 +184,17 @@ function EvidenceFields(props: { entry: Entry }) {
 }
 
 function EvidenceItem(props: { entry: Entry }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [open, setOpen] = useState(false)
   const e = props.entry
   return (
-    <div className='space-y-2 border-b py-3'>
+    <div className='flex flex-col gap-2 border-b py-3'>
       <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
         <EvidenceBadge result={e.result} />
         <span>{formatTimestampToDate(e.created_at)}</span>
         <span>
-          {t('User')} #{e.user_id} · Key #{e.token_id}
+          {t('User')} #{e.user_id} · {t('Key')} #{e.token_id}
         </span>
         <Button
           size='sm'
@@ -168,8 +206,8 @@ function EvidenceItem(props: { entry: Entry }) {
         </Button>
       </div>
       <p className='text-muted-foreground font-mono text-xs break-all'>
-        {e.model} · {e.route} · HTTP {e.status} · {e.input ?? '—'} /{' '}
-        {e.output ?? '—'}
+        {e.model} · {e.route} · HTTP {e.status} ·{' '}
+        {formatNumber(e.input, locale)} / {formatNumber(e.output, locale)}
       </p>
       {open && <EvidenceFields entry={e} />}
     </div>
@@ -181,43 +219,60 @@ export function RequestEvidence() {
   const labels = useLabels()
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<Result | 'alerts'>('alerts')
-  const [query, setQuery] = useState('')
+  const viewer = useAuthStore((state) => state.auth.user?.id)
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+  } = useForm({
+    defaultValues: { query: '' },
+    resolver: zodResolver(evidenceFilter),
+  })
   const [filter, setFilter] = useState('')
   const [pages, setPages] = useState<number[]>([])
   const before = pages.at(-1)
   const alerts = useQuery({
-    queryKey: ['request-evidence-alerts'],
+    queryKey: ['request-evidence-alerts', viewer],
     retry: false,
     gcTime: 0,
     refetchInterval: 30000,
     queryFn: async () =>
-      (
-        await api.get<{ data: Entry[]; enabled: boolean }>(
-          '/api/log/evidence/',
-          { params: { result: 'refusal' } }
-        )
-      ).data,
+      requireServerSuccess(
+        (
+          await api.get<{ success: boolean; data: Entry[]; enabled: boolean }>(
+            '/api/log/evidence/',
+            { params: { result: 'refusal' } }
+          )
+        ).data
+      ),
   })
   const page = useQuery({
-    queryKey: ['request-evidence', result, before, filter],
-    enabled: open,
+    queryKey: ['request-evidence', viewer, result, before, filter],
+    enabled: open && !alerts.isError,
+    refetchInterval: before ? false : 30000,
     retry: false,
     gcTime: 0,
     queryFn: async () =>
-      (
-        await api.get<{ data: Entry[] }>('/api/log/evidence/', {
-          params: {
-            result,
-            before,
-            ...(/^#\d+$/.test(filter)
-              ? { token_id: filter.slice(1) }
-              : { request_id: filter }),
-          },
-        })
-      ).data.data,
+      requireServerSuccess(
+        (
+          await api.get<{ success: boolean; data: Entry[] }>(
+            '/api/log/evidence/',
+            {
+              params: {
+                result,
+                before,
+                ...(/^#\d+$/.test(filter)
+                  ? { token_id: filter.slice(1) }
+                  : { request_id: filter }),
+              },
+            }
+          )
+        ).data
+      ).data,
   })
+  if (alerts.isError) return <span role='alert'>{t('Unavailable')}</span>
   if (alerts.data?.enabled === false) return null
-  const entries = page.data ?? []
+  const entries = page.isError ? [] : (page.data ?? [])
   const count = alerts.data?.data.length ?? 0
   return (
     <>
@@ -231,7 +286,6 @@ export function RequestEvidence() {
             label={`${labels.refusal} ${count > 50 ? '50+' : count}`}
           />
         )}
-        {alerts.isError && <span role='alert'>{t('Unavailable')}</span>}
       </Button>
       <Dialog
         open={open}
@@ -258,26 +312,42 @@ export function RequestEvidence() {
         </div>
         <form
           className='my-3 flex gap-2'
-          onSubmit={(event) => {
-            event.preventDefault()
-            setFilter(query.trim())
+          onSubmit={handleSubmit(({ query }) => {
+            setFilter(query)
             setPages([])
-            if (filter === query.trim() && !before) void page.refetch()
-          }}
+            if (filter === query && !before) void page.refetch()
+          })}
         >
           <Input
             aria-label={t('Request ID or #Key ID')}
             placeholder={t('Request ID or #Key ID')}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            aria-invalid={!!errors.query}
+            aria-describedby={errors.query ? 'evidence-query-error' : undefined}
+            {...register('query')}
           />
           <Button type='submit' variant='outline'>
             {t('Search')}
           </Button>
         </form>
-        {page.isLoading && <p role='status'>{t('Loading...')}</p>}
-        {page.isError && <p role='alert'>{t('Failed to load data')}</p>}
-        {page.isSuccess && entries.length === 0 && <p>{t('No results')}</p>}
+        {errors.query && (
+          <p
+            role='alert'
+            id='evidence-query-error'
+            className='text-destructive text-sm'
+          >
+            {t('Invalid ID')}
+          </p>
+        )}
+        {page.isLoading && <LoadingState size='sm' />}
+        {page.isError && (
+          <ErrorState
+            title={t('Failed to load data')}
+            onRetry={() => void page.refetch()}
+          />
+        )}
+        {page.isSuccess && entries.length === 0 && (
+          <EmptyState title={t('No results')} />
+        )}
         {entries.slice(0, 50).map((entry) => (
           <EvidenceItem key={entry.id} entry={entry} />
         ))}

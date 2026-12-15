@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -28,6 +29,7 @@ type EvidenceDetail struct {
 	Attempts  []EvidenceAttempt `json:"attempts,omitempty"`
 	BodyMAC   string            `json:"body_mac,omitempty"`
 	Bytes     int64             `json:"bytes"`
+	Quota     *int              `json:"quota,omitempty"`
 	Waived    bool              `json:"waived"`
 	Estimated bool              `json:"estimated"`
 	Prewarm   bool              `json:"prewarm"`
@@ -112,7 +114,7 @@ func (codec *EvidenceCodec) Record(c *gin.Context, panicked bool) error {
 	if e.RequestID == "" {
 		e.RequestID = common.NewRequestId()
 	}
-	var d EvidenceDetail
+	d := EvidenceDetail{Prewarm: c.GetBool("responses_prewarm")}
 	attempts, _ := c.Get("evidence_attempts")
 	d.Attempts, _ = attempts.([]EvidenceAttempt)
 	if v, ok := c.Get(common.KeyBodyStorage); ok {
@@ -138,6 +140,7 @@ func (codec *EvidenceCodec) Record(c *gin.Context, panicked bool) error {
 	}
 	if p != nil {
 		e.Input, e.Output = &p.PromptTokens, &p.CompletionTokens
+		d.Quota = &p.Quota
 		e.Model = p.ModelName
 
 		other := gjson.Parse(p.Other.JSONString())
@@ -145,15 +148,37 @@ func (codec *EvidenceCodec) Record(c *gin.Context, panicked bool) error {
 		d.End = stream.Get("end_reason").Str
 		a := other.Get("admin_info")
 		d.Waived = a.Get("claude_refusal_waived_quota").Int() > 0
-		d.Estimated = a.Get("claude_diagnostics.estimated").Bool()
+		d.Estimated = a.Get("claude_diagnostics.estimated").Bool() || a.Get("local_count_tokens").Bool()
+		switch a.Get("usage_billing_path").Str {
+		case usageBillingPathLocal, usageBillingPathOpenAIEstimated, usageBillingPathAnthropicEstimated, usageBillingPathGeminiEstimated:
+			d.Estimated = true
+		}
 		d.Category = a.Get("claude_diagnostics.stop_details.category").Str
 	}
 	if len(e.Model) > 255 {
 		e.Model = ""
 	}
-	reason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
 	if panicked {
 		e.Status = 500
+	}
+	classifyEvidence(c, &e, &d, stream)
+	payload, err := common.Marshal(d)
+	if err != nil {
+		return err
+	}
+	e.Sealed = base64.StdEncoding.EncodeToString(codec.aead.Seal(nil, nil, payload, []byte(e.RequestID)))
+	return e.Store()
+}
+
+func classifyEvidence(c *gin.Context, e *model.RequestEvidence, d *EvidenceDetail, stream gjson.Result) {
+	reason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	terminal := status.OutcomeSnapshot()
+	if terminal.EndReason != "" {
+		d.End = string(terminal.EndReason)
+	}
+	if isPolicyCode(terminal.ErrorCode) || isPolicyCode(terminal.IncompleteReason) {
+		reason = "content_policy_violation"
 	}
 	switch {
 	case reason == "claude_stop_reason=refusal" || reason == "openai_finish_reason=content_filter" || reason == "openai_refusal" || reason == "content_policy_violation":
@@ -161,30 +186,30 @@ func (codec *EvidenceCodec) Record(c *gin.Context, panicked bool) error {
 		d.Reason = reason
 		if d.Category == "reasoning_extraction" || d.Category == "frontier_llm" {
 			e.Result = "review"
-		} else if e.TokenID > 0 {
-			n, err := e.PriorRefusals()
-			if err != nil {
-				common.SysError("refusal frequency lookup failed")
-			} else if n >= 2 {
-				e.Result = "review"
-			}
 		}
-	case d.End == "client_gone" || d.End == "timeout" || stream.Get("response_status").Str == "cancelled":
+	case strings.HasPrefix(reason, "gemini_block_reason=") && reason != "gemini_block_reason=" && reason != "gemini_block_reason=BLOCK_REASON_UNSPECIFIED":
+		e.Result = "refusal"
+		d.Reason = "gemini_block_reason"
+		switch category := strings.TrimPrefix(reason, "gemini_block_reason="); category {
+		case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "OTHER":
+			d.Category = category
+		}
+	case d.End == "client_gone" || d.End == "timeout" || stream.Get("response_status").Str == "cancelled" || terminal.Response == relaycommon.ResponseOutcomeCancelled:
 		e.Result = "interrupted"
-	case e.Status >= 400 || c.GetBool("relay_failed") || stream.Get("response_status").Str == "failed":
+	case e.Status >= 400 || c.GetBool("relay_failed") || stream.Get("response_status").Str == "failed" || terminal.Response == relaycommon.ResponseOutcomeFailed:
 		e.Result = "failure"
 		d.Reason = c.GetString("evidence_error")
-	case stream.Get("status").Str == "error":
+	case terminal.ExpectsTerminal && terminal.Response == relaycommon.ResponseOutcomeUnknown && terminal.EndReason != relaycommon.StreamEndReasonDone:
+		e.Result = "interrupted"
+		d.Reason = "missing_terminal_event"
+	case stream.Get("status").Str == "error" || terminal.HasErrors:
 		e.Result = "interrupted"
 	case !d.Prewarm && (e.Route == "/v1/messages" || e.Route == "/v1/responses" || strings.HasSuffix(e.Route, "/completions")) && (e.Output == nil || *e.Output == 0):
 		e.Result = "zero"
 	}
-	payload, err := common.Marshal(d)
-	if err != nil {
-		return err
-	}
-	e.Sealed = base64.StdEncoding.EncodeToString(codec.aead.Seal(nil, nil, payload, []byte(e.RequestID)))
-	return model.DB.Create(&e).Error
+}
+func isPolicyCode(code string) bool {
+	return code == "content_policy_violation" || code == "content_filter" || code == "safety"
 }
 
 // ObserveOpenAIRefusal inspects only protocol fields, never output prose or a caller's prompt.
@@ -194,6 +219,20 @@ func ObserveOpenAIRefusal(c *gin.Context, raw []byte, event string) {
 	}
 	mark := func() { common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_refusal") }
 	switch event {
+	case "error", "response.error":
+		for _, path := range []string{"code", "error.code", "response.error.code"} {
+			if isPolicyCode(ojson.GetBytesNoCopy(raw, path).Str) {
+				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "content_policy_violation")
+				return
+			}
+		}
+	case "response.output_item.added", "response.output_item.done":
+		for _, part := range ojson.GetBytesNoCopy(raw, "item.content").Array() {
+			if part.Get("type").Str == "refusal" {
+				mark()
+				return
+			}
+		}
 	case "response.refusal.delta", "response.refusal.done":
 		mark()
 	case "response.content_part.added", "response.content_part.done":
@@ -213,7 +252,7 @@ func ObserveOpenAIRefusal(c *gin.Context, raw []byte, event string) {
 		if event != "" {
 			prefix = "response."
 		}
-		if ojson.GetBytesNoCopy(raw, prefix+"incomplete_details.reason").Str == "content_filter" || ojson.GetBytesNoCopy(raw, prefix+"error.code").Str == "content_policy_violation" {
+		if isPolicyCode(ojson.GetBytesNoCopy(raw, prefix+"incomplete_details.reason").Str) || isPolicyCode(ojson.GetBytesNoCopy(raw, prefix+"error.code").Str) {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "content_policy_violation")
 			return
 		}

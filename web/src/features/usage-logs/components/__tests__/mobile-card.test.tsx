@@ -337,3 +337,17 @@ it('shows loading placeholders without displaying stale log fields', () => {
     screen.queryByRole('button', { name: /^Model:/ })
   ).not.toBeInTheDocument()
 })
+
+it('mobile risk opens the correct entry and keeps a failed retry separate', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    logs: [
+      { ...log, request_id: 'failed-retry', type: 5, risk: 'normal' },
+      { ...log, id: 2, request_id: 'rejected-request', risk: 'refusal' },
+    ],
+  })
+  expect(screen.getByRole('button', { name: 'Failed' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Upstream refusal' }))
+  const details = await screen.findByRole('dialog', { name: /Log Details/ })
+  expect(within(details).getByText('rejected-request')).toBeVisible()
+})

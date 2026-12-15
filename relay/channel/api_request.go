@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -507,7 +508,14 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 				_ = resp.Body.Close()
 			}
 		}
+		service.RecordEvidenceAttempt(c, "", statusCode)
 		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
+	}
+	if resp != nil {
+		prefix := resp.Header.Get("X-CodexProxy-Create-Id-Prefix")
+		if id, ok := strings.CutSuffix(prefix, "-ws-"); ok && len(id) == 36 && uuid.Validate(id) == nil {
+			c.Set("proxy_create_prefix", prefix)
+		}
 	}
 	return targetConn, nil
 }

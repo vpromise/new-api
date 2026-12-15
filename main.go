@@ -190,7 +190,7 @@ func main() {
 	// switch are enforced inside the runner and each handler's Enabled().
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
-	if common.IsMasterNode && service.Evidence != nil {
+	if common.IsMasterNode {
 		model.StartEvidenceCleanup()
 	}
 

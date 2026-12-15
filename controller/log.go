@@ -6,8 +6,10 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -61,9 +63,9 @@ func GetAllLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if service.Evidence != nil {
-		if err := model.AttachEvidenceResults(logs); err != nil {
-			common.SysError("request risk lookup failed")
+	if service.Evidence != nil && middleware.HasPermission(c, authz.AuditRead) {
+		if err := model.AttachEvidenceResults(logs, c.GetInt("role")); err != nil {
+			common.SysError(common.LogText("request risk lookup failed"))
 		}
 	}
 	if c.GetInt("role") < common.RoleRootUser {

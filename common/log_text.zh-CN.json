@@ -1,4 +1,7 @@
 {
+  "failed to persist request evidence %s": "请求取证写入失败 %s",
+  "request evidence expiration failed": "清理过期请求取证记录失败",
+  "request risk lookup failed": "请求风险查询失败",
   "%d quota points": "%d 点额度",
   "%s after refresh: %s": "%s（刷新凭证后重试）: %s",
   "%s failed: %s": "%s 构建失败，%s",

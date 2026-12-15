@@ -379,7 +379,7 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
-		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"X-Codexproxy-Create-Id-Prefix": {"019af703-2345-7890-8abc-ff1234567890-ws-"}})
 		if !assert.NoError(t, err) {
 			return
 		}
@@ -611,6 +611,7 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	for index, expectedQuota := range []int{1000, 2000} {
 		assert.Equal(t, expectedQuota, logs[index].Quota)
 		assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", index), logs[index].RequestId)
+		assert.Equal(t, fmt.Sprintf("019af703-2345-7890-8abc-ff1234567890-ws-%d", index+1), logs[index].UpstreamRequestId)
 		assert.Equal(t, 1000, logs[index].PromptTokens)
 		assert.Equal(t, 10, logs[index].CompletionTokens)
 	}
