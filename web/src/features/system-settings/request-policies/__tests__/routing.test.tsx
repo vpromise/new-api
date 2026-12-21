@@ -20,8 +20,10 @@ import { useState } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { formatTimestampToDate } from '@/lib/format'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
+import { PolicyDecisionRecord } from '../decision-record'
 import { RoutingPolicySection } from '../routing-section'
 
 const options = {
@@ -1032,3 +1034,37 @@ it.each([
     expect(api.patch).not.toHaveBeenCalled()
   }
 )
+
+it('shows quota recovery and signed history loss separately from HTTP success', () => {
+  const reset = 1800000000
+  render(
+    <PolicyDecisionRecord
+      events={[
+        {
+          attempt: 1,
+          elapsed_ms: 12,
+          channel_id: 31,
+          reset_at: reset,
+          health: 'quota_cooldown',
+          decision: { action: 'cooldown', source: 'proxy', reason: '5h' },
+        },
+        {
+          attempt: 2,
+          elapsed_ms: 24,
+          channel_id: 32,
+          status: 200,
+          decision: {
+            action: 'stop',
+            source: 'upstream',
+            reason: 'thinking_dropped',
+          },
+        },
+      ]}
+    />
+  )
+  const flow = screen.getByRole('list', { name: 'Request decision flow' })
+  expect(flow).toHaveTextContent('Expected recovery')
+  expect(flow).toHaveTextContent(formatTimestampToDate(reset))
+  expect(flow).toHaveTextContent('Upstream dropped thinking blocks · #32')
+  expect(flow).toHaveTextContent('HTTP 200')
+})

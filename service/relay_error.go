@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,6 +21,22 @@ import (
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
+	}
+	if r := claudeRoute(c); r != nil {
+		if c.Writer.Written() || c.Request.Context().Err() != nil {
+			return PolicyDecision{Action: "stop", Reason: "response_started", Source: "system"}
+		}
+		if err.StatusCode == 400 && ClaudeTransferActive(c) {
+			message := strings.ToLower(err.Error())
+			if strings.Contains(message, "signature") || strings.Contains(message, "bound to a different conversation") {
+				r.rejectTarget()
+			}
+		}
+		unavailable := r.failure == "issuer_unavailable" && err.StatusCode >= 500
+		exhausted := r.quotaID > 0 && r.quotaID == r.owner && err.StatusCode == 429
+		if r.key != "" && (unavailable || exhausted) && retryTimes > 0 && !types.IsSkipRetryError(err) && r.transfer(c, r.failure) != nil {
+			return PolicyDecision{Action: "retry", Reason: "signed_transfer", Source: "thinking_signature"}
+		}
 	}
 	if ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		source := RequestPolicy(c).SessionModeSource

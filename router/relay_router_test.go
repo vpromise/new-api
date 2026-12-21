@@ -1766,3 +1766,138 @@ func TestNativeStreamDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeSignedFailover(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_ROUTE_AFFINITY", "true")
+	old := common.RetryTimes
+	common.RetryTimes = 2
+	t.Cleanup(func() { common.RetryTimes = old })
+	const name = "claude-opus-4-6"
+	for _, tc := range []struct {
+		name, window             string
+		disable, tool, allowTool bool
+		status, calls            int
+	}{
+		{"5h", "account-5h", false, false, false, 200, 3},
+		{"7d", "7d", false, false, false, 200, 3},
+		{"short throttle", "", false, false, false, 429, 2},
+		{"manual disable", "", true, false, false, 200, 2},
+		{"tool not verified", "", true, true, false, 409, 1},
+		{"verified tool", "", true, true, true, 200, 2},
+		{"signature rejected", "account-5h", false, false, false, 400, 3},
+		{"quota on both", "account-7d", false, false, false, 429, 3},
+		{"thinking dropped", "", true, false, false, 200, 2},
+		{"interrupted", "", true, false, false, 200, 2},
+		{"unconfirmed", "", true, false, false, 200, 2},
+		{"removed account", "", false, false, false, 200, 3},
+		{"wrong model", "", true, false, false, 409, 1},
+		{"body conversion", "", true, false, false, 409, 1},
+		{"unverified server failure", "", false, false, false, 503, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRelayHarness(t)
+			src := h.newChannel(constant.ChannelTypeAnthropic, "source")
+			src.Models = name
+			src.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+			h.install(t, src)
+			dst := h.newChannel(constant.ChannelTypeAnthropic, "backup")
+			dst.Models = name
+			dst.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: tc.name != "body conversion"})
+			require.NoError(t, dst.Insert())
+			verifiedModel := name
+			if tc.name == "wrong model" {
+				verifiedModel = "claude-unverified"
+			}
+			t.Setenv("CLAUDE_SIGNED_FAILOVER", fmt.Sprintf(`[{"model":%q,"from":%d,"to":%d,"tools":%t}]`, verifiedModel, src.Id, dst.Id, tc.allowTool))
+			sig := fmt.Sprintf("signed-%d", time.Now().UnixNano())
+			blocks := fmt.Sprintf(`[{"type":"thinking","thinking":"","signature":%q},{"type":"text","text":"question"}]`, sig)
+			follow := `"next"`
+			if tc.tool {
+				blocks = strings.TrimSuffix(blocks, "]") + `,{"type":"tool_use","id":"toolu_test","name":"lookup","input":{}}]`
+				follow = `[{"type":"tool_result","tool_use_id":"toolu_test","content":"ok"}]`
+			}
+			h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				if attempt == 1 {
+					_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","content":%s,"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`, blocks)
+					return
+				}
+				if attempt == 2 && (tc.name == "removed account" || tc.name == "unverified server failure") {
+					if tc.name == "removed account" {
+						w.Header().Set("X-Cpa-Claude-Binding", "issuer_unavailable")
+					}
+					w.WriteHeader(503)
+					_, _ = io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"unavailable"}}`)
+					return
+				}
+				if (req.Header.Get("X-Api-Key") == "source" && attempt == 2 && !tc.disable) || tc.name == "quota on both" {
+					if tc.window != "" {
+						w.Header().Set("X-Cpa-Claude-Quota", tc.window)
+						w.Header().Set("X-Cpa-Claude-Reset", fmt.Sprint(time.Now().Unix()+3600))
+					}
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(429)
+					_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"quota"}}`)
+					return
+				}
+				if tc.name == "signature rejected" {
+					w.WriteHeader(400)
+					_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad signature"}}`)
+					return
+				}
+				if tc.name == "interrupted" && attempt == 2 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"input_transformations\":[],\"usage\":{\"input_tokens\":3}}}\n\n")
+					return
+				}
+				changes := "[]"
+				if tc.name == "unconfirmed" {
+					changes = "null"
+				}
+				if tc.name == "thinking dropped" {
+					changes = `[{"type":"thinking_dropped","reason":"end_user_binding_mismatch"}]`
+				}
+				_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","input_transformations":%s,"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`, changes)
+			}
+			prefix := fmt.Sprintf(`{"model":%q,"max_tokens":64,"messages":[{"role":"user","content":%q}`, name, sig)
+			first := h.post(t, "/v1/messages", prefix+"]}")
+			require.Equal(t, 200, first.status, first.body)
+			if tc.disable {
+				require.NoError(t, model.DB.Model(src).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			}
+			model.InitChannelCache()
+			body := prefix + fmt.Sprintf(`,{"role":"assistant","content":%s},{"role":"user","content":%s}],"stream":%t}`, blocks, follow, tc.name == "interrupted")
+			out := h.post(t, "/v1/messages", body)
+			require.Equal(t, tc.status, out.status, out.body)
+			sent := h.upstream.captured()
+			require.Len(t, sent, tc.calls)
+			for _, req := range sent[1:] {
+				assert.Equal(t, body, req.Body)
+			}
+			if out.status != 200 {
+				assert.Zero(t, out.quota)
+				if tc.name == "quota on both" || tc.name == "signature rejected" {
+					again := h.post(t, "/v1/messages", body)
+					assert.Equal(t, 429, again.status)
+					assert.NotEmpty(t, again.header.Get("Retry-After"))
+					assert.Len(t, h.upstream.captured(), tc.calls)
+				}
+				return
+			}
+			assert.Equal(t, "backup", sent[len(sent)-1].Header.Get("X-Api-Key"))
+			assert.Contains(t, sent[len(sent)-1].Header.Get("Anthropic-Beta"), "thinking-binding-controls")
+			if tc.name != "interrupted" {
+				assert.Equal(t, first.quota, out.quota)
+			}
+			require.NoError(t, model.DB.Model(src).Update("status", common.ChannelStatusEnabled).Error)
+			model.InitChannelCache()
+			again := h.post(t, "/v1/messages", strings.Replace(body, `"stream":true`, `"stream":false`, 1))
+			require.Equal(t, 200, again.status, again.body)
+			want := "backup"
+			if tc.name == "thinking dropped" || tc.name == "interrupted" || tc.name == "unconfirmed" {
+				want = "source"
+			}
+			assert.Equal(t, want, h.upstream.captured()[tc.calls].Header.Get("X-Api-Key"))
+		})
+	}
+}

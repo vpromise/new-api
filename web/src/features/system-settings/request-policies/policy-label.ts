@@ -11,6 +11,28 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Request failed')
     case 'task_failed':
       return t('Task failed')
+    case 'proxy':
+      return 'CodexProxy'
+    case 'shared':
+    case 'pool':
+    case 'quota_cooldown':
+      return t('Waiting for quota reset')
+    case 'thinking_signature':
+      return t('Thinking signature')
+    case 'signed_transfer':
+      return t('Retry with signed history')
+    case 'channel_disabled':
+      return t('Original channel disabled')
+    case 'issuer_unavailable':
+      return t('Signing account unavailable')
+    case 'response_started':
+      return t('Response started or request cancelled')
+    case 'thinking_dropped':
+      return t('Upstream dropped thinking blocks')
+    case 'thinking_retained':
+      return t('No thinking blocks reported dropped')
+    case 'thinking_unconfirmed':
+      return t('Thinking retention unconfirmed')
     case 'strict_session':
       return t('Session behavior prevents switching channels')
     case 'attempt_budget_exhausted':

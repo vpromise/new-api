@@ -16,6 +16,8 @@ rate_limit.reached: "You have reached the request limit: maximum {{.Max}} reques
 rate_limit.total_reached: "You have reached the total request limit: maximum {{.Max}} requests in {{.Minutes}} minutes, including failed attempts. Please check that your requests are correct"
 distributor.invalid_request: "Invalid request: {{.Error}}"
 distributor.invalid_channel_id: "Invalid channel ID"
+distributor.signed_session_unavailable: "The original account is unavailable and no verified route can preserve this signed conversation. Wait for recovery or start a new conversation."
+distributor.signed_session_exhausted: "The account for this signed conversation has exhausted its quota. Wait for the retry interval or start a new conversation."
 distributor.channel_disabled: "This channel has been disabled"
 distributor.token_no_model_access: "This token has no access to any models"
 distributor.token_model_forbidden: "This token has no access to model {{.Model}}"

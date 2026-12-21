@@ -16,6 +16,14 @@ import (
 // estimation. A thinking block or an empty response alone proves neither a
 // refusal nor exhaustion of the output budget.
 func observeClaudeResponse(c *gin.Context, info *relaycommon.RelayInfo, event *dto.ClaudeResponse, rawUsage ojson.Result, frame string, body []byte) {
+	if service.ClaudeTransferActive(c) {
+		if body != nil {
+			service.ObserveClaudeTransformations(c, ojson.GetBytesNoCopy(body, "input_transformations"))
+		} else if event.Type == "message_start" || event.Type == "message_delta" || event.Type == "message_stop" {
+			service.ObserveClaudeTransformations(c, ojson.Get(frame, "message.input_transformations"))
+			service.ObserveClaudeTransformations(c, ojson.Get(frame, "input_transformations"))
+		}
+	}
 	if info.ClaudeDiagnostics == nil {
 		info.ClaudeDiagnostics = &relaycommon.ClaudeDiagnostics{}
 	}

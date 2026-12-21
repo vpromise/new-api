@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -354,5 +356,72 @@ func TestUnavailableSignedChannelCannotFailOver(t *testing.T) {
 		require.NotNil(t, err)
 		require.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
 		require.Equal(t, "strict_session_binding_unavailable", err.Message)
+	}
+}
+
+func TestSignedRoutingDatabaseMatrix(t *testing.T) {
+	t.Setenv("CLAUDE_NATIVE_ROUTE_AFFINITY", "true")
+	for _, dbtype := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dbtype.kind, func(t *testing.T) {
+			dsn := os.Getenv(dbtype.env)
+			if dbtype.env != "" && dsn == "" {
+				t.Skip("database not configured")
+			}
+			db := modelManagementDB(t, dbtype.kind, dsn)
+			name := fmt.Sprintf("claude-signed-%s-%d", dbtype.kind, time.Now().UnixNano())
+			t.Setenv("CLAUDE_SIGNED_FAILOVER", fmt.Sprintf(`[{"model":%q,"from":91,"to":92}]`, name))
+			for _, id := range []int{91, 92} {
+				ch := model.Channel{Id: id, Type: constant.ChannelTypeAnthropic, Key: "fixture", Name: "fixture", Status: common.ChannelStatusEnabled, Models: name, Group: "default", Priority: common.GetPointer(int64(100 - id))}
+				ch.SetSetting(kitdto.ChannelSettings{PassThroughBodyEnabled: true})
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			makeCtx := func(signed bool) *gin.Context {
+				c := newPinRetryContext()
+				body := `{"messages":[{"role":"user","content":"hello"}]}`
+				if signed {
+					body = `{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"sample"}]}]}`
+				}
+				c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+				common.SetContextKey(c, constant.ContextKeyUserId, 123)
+				common.SetContextKey(c, constant.ContextKeyTokenId, 321)
+				t.Cleanup(func() { common.CleanupBodyStorage(c); service.ReleaseClaudeTransfer(c) })
+				return c
+			}
+			choose := func(c *gin.Context) (*model.Channel, *service.ChannelSelectError) {
+				ch, _, err := service.SelectChannelForRequest(c, name, &service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: name})
+				return ch, err
+			}
+			first := makeCtx(false)
+			ch, selErr := choose(first)
+			require.Nil(t, selErr)
+			require.Equal(t, 91, ch.Id)
+			service.RememberClaudeSignature(first, name, ch.Id, sha256.Sum256([]byte("sample")))
+			first.Set("channel_id", ch.Id)
+			service.ObserveClaudeAvailability(first, &http.Response{StatusCode: 429, Header: http.Header{"X-Cpa-Claude-Quota": {"pool-5h"}, "X-Cpa-Claude-Reset": {fmt.Sprint(time.Now().Unix() + 1800)}}})
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				model.InitChannelCache()
+				ordinary, err := choose(makeCtx(false))
+				require.Nil(t, err)
+				require.Equal(t, 92, ordinary.Id)
+				signed := makeCtx(true)
+				backup, err := choose(signed)
+				require.Nil(t, err)
+				require.Equal(t, 92, backup.Id)
+				// An overlapping request must not race the first migration.
+				busy := makeCtx(true)
+				_, err = choose(busy)
+				require.NotNil(t, err)
+				assert.Equal(t, 429, err.StatusCode)
+				assert.NotEmpty(t, busy.Writer.Header().Get("Retry-After"))
+				service.ReleaseClaudeTransfer(signed)
+				pinned := makeCtx(true)
+				service.GetChannelConstraints(pinned).AddPin(dto.ChannelPin{ChannelId: 92, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+				_, err = choose(pinned)
+				require.NotNil(t, err)
+				assert.Equal(t, 409, err.StatusCode)
+			}
+		})
 	}
 }

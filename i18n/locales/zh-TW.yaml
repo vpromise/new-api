@@ -17,6 +17,8 @@ rate_limit.reached: "您已達到請求數限制：{{.Minutes}}分鐘內最多�
 rate_limit.total_reached: "您已達到總請求數限制：{{.Minutes}}分鐘內最多請求{{.Max}}次，包括失敗次數，請檢查您的請求是否正確"
 distributor.invalid_request: "無效的請求，{{.Error}}"
 distributor.invalid_channel_id: "無效的管道 Id"
+distributor.signed_session_unavailable: "原帳號無法使用，目前沒有能安全保留思考簽章的管道。請等待恢復或建立新對話。"
+distributor.signed_session_exhausted: "目前對話綁定的帳號額度已用盡，請等待額度恢復或建立新對話。"
 distributor.channel_disabled: "該管道已被禁用"
 distributor.token_no_model_access: "該令牌無權存取任何模型"
 distributor.token_model_forbidden: "該令牌無權存取模型 {{.Model}}"

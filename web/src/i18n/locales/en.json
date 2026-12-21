@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Thinking signature": "Thinking signature",
+    "Retry with signed history": "Retry with signed history",
+    "Original channel disabled": "Original channel disabled",
+    "Signing account unavailable": "Signing account unavailable",
+    "Waiting for quota reset": "Waiting for quota reset",
+    "Response started or request cancelled": "Response started or request cancelled",
+    "Upstream dropped thinking blocks": "Upstream dropped thinking blocks",
+    "No thinking blocks reported dropped": "No thinking blocks reported dropped",
+    "Thinking retention unconfirmed": "Thinking retention unconfirmed",
+    "Expected recovery": "Expected recovery",
     "Upstream error": "Upstream error",
     "Missing message start": "Missing message start",
     "Missing final message delta": "Missing final message delta",

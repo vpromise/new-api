@@ -134,6 +134,15 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 		req.Set(sessionHeader, sessionID)
 	}
 	CommonClaudeHeadersOperation(c, req, info)
+	if service.ClaudeTransferActive(c) {
+		const diagnostic = "thinking-binding-controls-2026-08-01"
+		beta := req.Get("Anthropic-Beta")
+		if beta == "" {
+			req.Set("Anthropic-Beta", diagnostic)
+		} else if !strings.Contains(beta, diagnostic) {
+			req.Set("Anthropic-Beta", beta+","+diagnostic)
+		}
+	}
 	return nil
 }
 
