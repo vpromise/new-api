@@ -283,6 +283,9 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			if containsNetworkErrorDetail(openAIError.Code) {
 				result.Type = string(ErrorTypeUpstreamError)
 			}
+			if containsNetworkErrorDetail(openAIError.Code) {
+				result.Type = string(ErrorTypeUpstreamError)
+			}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {

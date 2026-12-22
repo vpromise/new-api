@@ -24,7 +24,6 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -126,7 +125,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				writeRelayStreamError(c, relayFormat, newAPIError)
+				helper.StreamErrorData(c, relayFormat, newAPIError)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -225,7 +224,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
+		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
 		Retry:       common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0
@@ -300,23 +299,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 }
 
-func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
-	// 心跳提交响应头后，最终错误继续通过同一个流返回。
-	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
-	if status == nil {
-		status = relaycommon.NewStreamStatus()
-		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
-	}
-	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
-	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
-		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: relayClaudeError(c, apiError)})
-		return
-	}
-	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	helper.Done(c)
-}
-
 // CountClaudeTokens forwards Anthropic's token-counting utility endpoint.
 func CountClaudeTokens(c *gin.Context) {
 	Relay(c, types.RelayFormatClaude)
@@ -338,26 +320,7 @@ func writeClaudeRelayError(c *gin.Context, apiErr *types.NewAPIError) {
 		c.Data(apiErr.StatusCode, "application/json; charset=utf-8", body)
 		return
 	}
-	c.JSON(apiErr.StatusCode, gin.H{"type": "error", "error": relayClaudeError(c, apiErr), "request_id": common.ClaudeProtocolRequestID(c)})
-}
-
-func relayClaudeError(c *gin.Context, apiErr *types.NewAPIError) types.ClaudeError {
-	upstreamURLs := common.UpstreamAddresses(c)
-	channelKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
-	claudeError := apiErr.ToClaudeError(upstreamURLs...)
-	if apiErr.GetErrorType() == types.ErrorTypeClaudeError {
-		if common.MaskSensitiveInfo(claudeError.Type, upstreamURLs...) != claudeError.Type ||
-			(channelKey != "" && strings.Contains(claudeError.Type, channelKey)) {
-			claudeError.Type = "api_error"
-		}
-	}
-	if channelKey != "" {
-		claudeError.Message = strings.ReplaceAll(claudeError.Message, channelKey, "***")
-	}
-	if apiErr.GetErrorType() != types.ErrorTypeClaudeError || claudeError.Type == "" || claudeError.Type == "<nil>" {
-		claudeError.Type = common.ClaudeProtocolErrorType(apiErr.StatusCode)
-	}
-	return claudeError
+	c.JSON(apiErr.StatusCode, gin.H{"type": "error", "error": helper.RelayClaudeError(c, apiErr), "request_id": common.ClaudeProtocolRequestID(c)})
 }
 
 var upgrader = websocket.Upgrader{
@@ -702,7 +665,7 @@ func executeTaskSubmissionWith(
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
+		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
 		Retry:       common.GetPointer(0),
 	}
 

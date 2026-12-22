@@ -93,9 +93,9 @@ func TestNativeClaudeStreamPreservesUpstreamCacheUsage(t *testing.T) {
 				RelayFormat: types.RelayFormatClaude,
 				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic},
 			}
-			state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
-			require.Nil(t, HandleStreamResponseData(ctx, info, state, start))
-			require.Nil(t, HandleStreamResponseData(ctx, info, state, delta))
+			state := NewStream(ctx, info)
+			require.Nil(t, state.HandleData(ctx, info, start))
+			require.Nil(t, state.HandleData(ctx, info, delta))
 			assert.Contains(t, rec.Body.String(), "data: "+start+"\n")
 			assert.Contains(t, rec.Body.String(), "data: "+delta+"\n")
 			assert.Equal(t, 600, state.Usage.PromptTokensDetails.CachedCreationTokens)
@@ -203,14 +203,16 @@ func TestNativeClaudeStreamCacheCorrections(t *testing.T) {
 				ctx, _ := gin.CreateTestContext(rec)
 				ctx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
 				info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic}}
-				state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+				state := NewStream(ctx, info)
 				var measured nativeStreamUsage
+				state.reported = &measured
 				delta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12` + tc.fields + `}}`
 				for _, event := range []string{start, delta, `{"type":"message_stop"}`} {
-					require.Nil(t, handleStreamResponseData(ctx, info, state, event, &measured))
+					require.Nil(t, state.HandleData(ctx, info, event))
 					require.Contains(t, rec.Body.String(), "data: "+event+"\n")
 				}
-				HandleStreamFinalResponse(ctx, info, state)
+				_, streamErr := state.Finish(ctx, info, nil)
+				require.Nil(t, streamErr)
 				bill, ok := state.Usage.BillingUsage.CanonicalUsage()
 				require.True(t, ok)
 				for label, u := range map[string]*dto.Usage{"complete": state.Usage, "settlement": bill, "interrupted after stop delta": measured.confirmed} {

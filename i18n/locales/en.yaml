@@ -48,6 +48,7 @@ relay.claude_stream_interrupted: "Upstream Claude stream ended before message_st
 relay.native_prompt_conflict: "Proxy configuration conflicts with native Claude prompt preservation"
 relay.redacted_upstream_status: "Upstream returned HTTP {{.Status}}"
 relay.response_rejected: "Response stopped by policy"
+relay.upstream_no_output: "The upstream ended the response without returning anything"
 
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"

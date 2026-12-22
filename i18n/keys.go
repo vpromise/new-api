@@ -57,6 +57,7 @@ const (
 	MsgRelayNativePromptConflict         = "relay.native_prompt_conflict"
 	MsgRelayRedactedUpstreamStatus       = "relay.redacted_upstream_status"
 	MsgRelayResponseRejected             = "relay.response_rejected"
+	MsgRelayUpstreamNoOutput             = "relay.upstream_no_output"
 )
 
 // Emails and the name of the token created at registration, in the

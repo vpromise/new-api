@@ -351,3 +351,20 @@ it('mobile risk opens the correct entry and keeps a failed retry separate', asyn
   const details = await screen.findByRole('dialog', { name: /Log Details/ })
   expect(within(details).getByText('rejected-request')).toBeVisible()
 })
+
+it('labels a no-output upstream failure apart from other errors', () => {
+  const errorLog = { ...log, type: 5, quota: 0, content: 'status_code=500' }
+  renderLogs({
+    logs: [
+      { ...errorLog, id: 11 },
+      {
+        ...errorLog,
+        id: 12,
+        content: 'status_code=400, Invalid signature',
+        other: JSON.stringify({ empty_failure: true }),
+      },
+    ],
+  })
+  expect(screen.getAllByText('Error')).toHaveLength(1)
+  expect(screen.getAllByText('No-output failure')).toHaveLength(1)
+})

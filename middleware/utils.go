@@ -20,7 +20,7 @@ func abortInvalidRelayToken(c *gin.Context, missing bool) {
 			message = "x-api-key header is required"
 		}
 	}
-	abortWithOpenAiMessage(c, http.StatusUnauthorized, message)
+	abortTokenAuthMessage(c, http.StatusUnauthorized, message)
 }
 
 func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code ...types.ErrorCode) {
@@ -50,6 +50,32 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
+	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+}
+
+// abortTokenAuthMessage aborts a TokenAuth 401/403 failure first, then lets a
+// uniquely owned native task route with meta.earlyNativeError customize only
+// the JSON response body while keeping the host's HTTP status.
+func abortTokenAuthMessage(c *gin.Context, statusCode int, message string, code ...types.ErrorCode) {
+	if common.IsClaudeMessagePath(c.Request.URL.Path) || common.IsClaudeModelsRequest(c) {
+		abortWithOpenAiMessage(c, statusCode, message, code...)
+		return
+	}
+	codeStr := ""
+	if len(code) > 0 {
+		codeStr = string(code[0])
+	}
+	userId := c.GetInt("id")
+	c.Abort()
+	if !respondEarlyNativeAuthError(c, statusCode) {
+		c.JSON(statusCode, gin.H{
+			"error": gin.H{
+				"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
+				"type":    "new_api_error",
+				"code":    codeStr,
+			},
+		})
+	}
 	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
 }
 

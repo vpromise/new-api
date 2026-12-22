@@ -185,6 +185,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
+	if newAPIError == nil {
+		newAPIError = WaiveEmptyStreamFailure(c, info)
+	}
 	if newAPIError != nil {
 		if partial, ok := usage.(*dto.Usage); ok && partial != nil && info.ChannelType == constant.ChannelTypeAnthropic && info.IsStream {
 			service.PostTextConsumeQuota(c, info, partial, nil)

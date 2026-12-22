@@ -40,6 +40,7 @@ func Distribute() func(c *gin.Context) {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
 		}()
+		requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
 		constraints := service.GetChannelConstraints(c)
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		nativeClaude := common.ClaudeNativeAPICompatibility() && common.IsClaudeMessagePath(c.Request.URL.Path)
@@ -59,7 +60,7 @@ func Distribute() func(c *gin.Context) {
 		}
 		// Use one model identity for token limits, channel selection, retries
 		// and pricing. Only the native relay needs the original suffix.
-		pathFilter := taskdto.ChannelFilter{Kind: taskdto.FilterRequestPath, RequestPath: c.Request.URL.Path}
+		pathFilter := taskdto.ChannelFilter{Kind: taskdto.FilterRequestPath, RequestPath: requestPath}
 		if nativeClaude {
 			if base, suffix := reasoning.SplitNativeClaudeSuffix(modelRequest.Model); suffix != "" {
 				modelRequest.Model = base
@@ -130,7 +131,7 @@ func Distribute() func(c *gin.Context) {
 					Ctx:         c,
 					ModelName:   modelRequest.Model,
 					TokenGroup:  usingGroup,
-					RequestPath: c.Request.URL.Path,
+					RequestPath: requestPath,
 					Retry:       common.GetPointer(0),
 				})
 			}
