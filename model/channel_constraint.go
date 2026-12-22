@@ -9,6 +9,7 @@ import (
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
+	dto.FilterChannelCooldown,
 	dto.FilterRequestPath,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
@@ -91,6 +92,8 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterChannelCooldown:
+		return !slices.Contains(filter.ExcludedIDs, ch.Id)
 	case dto.FilterRequestPath:
 		if filter.RequireAnthropic || filter.RequestPath == constant.ClaudeCountTokensPath {
 			return ch.Type == constant.ChannelTypeAnthropic

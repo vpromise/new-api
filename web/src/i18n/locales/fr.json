@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Thinking signature": "Signature Thinking",
+    "Retry with signed history": "Réessai avec historique signé",
+    "Original channel disabled": "Canal initial désactivé",
+    "Signing account unavailable": "Compte signataire indisponible",
+    "Waiting for quota reset": "En attente du renouvellement du quota",
+    "Response started or request cancelled": "Réponse démarrée ou requête annulée",
+    "Upstream dropped thinking blocks": "Blocs de réflexion supprimés en amont",
+    "No thinking blocks reported dropped": "Aucun bloc de réflexion signalé comme supprimé",
+    "Thinking retention unconfirmed": "Conservation de la réflexion non confirmée",
+    "Expected recovery": "Rétablissement prévu",
     "Upstream error": "Erreur en amont",
     "Missing message start": "Début du message absent",
     "Missing final message delta": "Dernière mise à jour du message absente",

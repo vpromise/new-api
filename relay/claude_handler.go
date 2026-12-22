@@ -167,6 +167,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
 		if httpResp.StatusCode != http.StatusOK {
 			if info.ChannelType == constant.ChannelTypeAnthropic {
+				service.ObserveClaudeAvailability(c, httpResp)
 				newAPIError = service.ClaudeRelayErrorHandler(c, httpResp)
 			} else {
 				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)

@@ -127,6 +127,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 			if channel == nil {
+				defer service.ReleaseClaudeTransfer(c)
 				channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
 					Ctx:         c,
 					ModelName:   modelRequest.Model,

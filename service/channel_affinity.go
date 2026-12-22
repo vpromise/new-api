@@ -583,6 +583,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 	var returnedToolID string
 	nativeClaude := ClaudeNativeRouteEnabled(c, modelName)
 	if nativeClaude {
+		setupClaudeRoute(c, modelName, usingGroup)
 		c.Set(claudeRouteGroup, usingGroup)
 		history := claudeAffinityHistory(c)
 		if channel, ok := knownClaudeSignature(c, modelName, usingGroup, history); ok {
@@ -789,6 +790,10 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		return
 	}
 	if setting == nil || !setting.Enabled {
+		return
+	}
+	if r := claudeRoute(c); r != nil && r.key != "" {
+		r.record(c, c.GetInt("channel_id"))
 		return
 	}
 	if setting.SwitchOnSuccess && c != nil {

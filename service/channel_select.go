@@ -118,6 +118,27 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
+	if r := claudeRoute(param.Ctx); r != nil {
+		if r.attempted {
+			ch := r.compatible(param.Ctx, r.target)
+			if ch == nil {
+				return nil, param.TokenGroup, errors.New("signed_session_target_unavailable")
+			}
+			MarkChannelAffinityUsed(param.Ctx, r.group, ch.Id)
+			return ch, r.group, nil
+		}
+		var excluded []int
+		for _, e := range r.edges {
+			for _, id := range []int{e.From, e.To} {
+				if r.until(id) > 0 {
+					excluded = append(excluded, id)
+				}
+			}
+		}
+		if len(excluded) > 0 {
+			filters = append(filters[:len(filters):len(filters)], dto.ChannelFilter{Kind: dto.FilterChannelCooldown, ExcludedIDs: excluded})
+		}
+	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
@@ -365,8 +386,26 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
+			r := claudeRoute(c)
+			until := r.until(preferredChannelID)
+			if r != nil && r.key != "" {
+				if r.current != r.owner && r.compatible(c, r.current) == nil {
+					return nil, "", r.unavailable(c, until)
+				}
+				if until > 0 || err == nil && preferred != nil && preferred.Status != common.ChannelStatusEnabled {
+					reason := "channel_disabled"
+					if until > 0 {
+						reason = "quota_cooldown"
+					}
+					if replacement := r.transfer(c, reason); replacement != nil {
+						MarkChannelAffinityUsed(c, usingGroup, replacement.Id)
+						return replacement, usingGroup, nil
+					}
+					return nil, "", r.unavailable(c, until)
+				}
+			}
 			affinitySatisfied := false
-			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
+			if until == 0 && err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
 			}
 			if affinitySatisfied {

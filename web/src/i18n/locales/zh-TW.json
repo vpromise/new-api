@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Thinking signature": "Thinking 簽章",
+    "Retry with signed history": "保留簽章切換渠道",
+    "Original channel disabled": "原渠道已停用",
+    "Signing account unavailable": "簽章帳號無法使用",
+    "Waiting for quota reset": "等待額度恢復",
+    "Response started or request cancelled": "回應已開始或請求已取消",
+    "Upstream dropped thinking blocks": "上游捨棄了思考區塊",
+    "No thinking blocks reported dropped": "上游未回報思考區塊遺失",
+    "Thinking retention unconfirmed": "無法確認思考區塊是否保留",
+    "Expected recovery": "預計恢復時間",
     "Upstream error": "上游錯誤",
     "Missing message start": "缺少訊息開始幀",
     "Missing final message delta": "缺少訊息結束原因幀",

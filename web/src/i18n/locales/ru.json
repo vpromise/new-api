@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Thinking signature": "Подпись Thinking",
+    "Retry with signed history": "Повтор с подписанной историей",
+    "Original channel disabled": "Исходный канал отключён",
+    "Signing account unavailable": "Аккаунт подписи недоступен",
+    "Waiting for quota reset": "Ожидание сброса квоты",
+    "Response started or request cancelled": "Ответ начат или запрос отменён",
+    "Upstream dropped thinking blocks": "Провайдер отбросил блоки размышления",
+    "No thinking blocks reported dropped": "Нет сообщений о потере блоков размышления",
+    "Thinking retention unconfirmed": "Сохранение размышления не подтверждено",
+    "Expected recovery": "Ожидаемое восстановление",
     "Upstream error": "Ошибка поставщика",
     "Missing message start": "Нет начала сообщения",
     "Missing final message delta": "Нет заключительного обновления сообщения",

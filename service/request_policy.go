@@ -24,6 +24,7 @@ type PolicyDecision struct {
 }
 
 type PolicyEvent struct {
+	ResetAt     int            `json:"reset_at,omitempty"`
 	Attempt     int            `json:"attempt"`
 	ChannelID   int            `json:"channel_id,omitempty"`
 	Group       string         `json:"group,omitempty"`
@@ -154,6 +155,13 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 	}
 	state.OutcomeRecorded = true
 	state.Successful = stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed")
+	if r := claudeRoute(c); r != nil && state.Successful && ClaudeTransferActive(c) && !r.dropped {
+		reason := "thinking_unconfirmed"
+		if r.observed {
+			reason = "thinking_retained"
+		}
+		state.AddEvent(PolicyEvent{ChannelID: c.GetInt("channel_id"), Decision: PolicyDecision{Action: "observe", Reason: reason, Source: "thinking_signature"}})
+	}
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
 	if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}

@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Thinking signature": "署名付き Thinking",
+    "Retry with signed history": "署名履歴を維持して再試行",
+    "Original channel disabled": "元のチャネルは無効です",
+    "Signing account unavailable": "署名元アカウントが利用不可",
+    "Waiting for quota reset": "クォータの回復待ち",
+    "Response started or request cancelled": "応答開始済みまたは要求取消済み",
+    "Upstream dropped thinking blocks": "上流が思考ブロックを破棄",
+    "No thinking blocks reported dropped": "思考ブロックの破棄報告なし",
+    "Thinking retention unconfirmed": "思考ブロックの保持は未確認",
+    "Expected recovery": "回復予定",
     "Upstream error": "上流エラー",
     "Missing message start": "開始イベントがありません",
     "Missing final message delta": "終了理由のイベントがありません",

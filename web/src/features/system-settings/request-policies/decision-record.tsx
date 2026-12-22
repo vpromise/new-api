@@ -1,5 +1,7 @@
 import { useTranslation } from 'react-i18next'
 
+import { formatTimestampToDate } from '@/lib/format'
+
 import type { PolicyEvent } from './api'
 import { policyLabel } from './policy-label'
 
@@ -47,6 +49,11 @@ export function PolicyDecisionRecord(props: {
             {t('Source')}: {policyLabel(t, event.decision.source)}
             {event.health ? ` · ${policyLabel(t, event.health)}` : ''}
           </p>
+          {event.reset_at ? (
+            <p className='text-xs font-medium'>
+              {t('Expected recovery')} · {formatTimestampToDate(event.reset_at)}
+            </p>
+          ) : null}
         </li>
       ))}
     </ol>

@@ -116,7 +116,11 @@ func RememberClaudeSignature(c *gin.Context, model string, channel int, digest [
 	if group == "" || channel <= 0 || !ClaudeNativeRouteEnabled(c, model) {
 		return
 	}
-	if err := getChannelAffinityCache().SetWithTTL(signatureCacheKey(c, model, group, digest), channel, time.Hour); err != nil {
+	key := signatureCacheKey(c, model, group, digest)
+	if r := claudeRoute(c); r != nil && r.key == key && r.owner != channel {
+		return
+	}
+	if err := getChannelAffinityCache().SetWithTTL(key, channel, time.Hour); err != nil {
 		common.SysError("could not record Claude thinking channel affinity")
 	}
 }
@@ -155,27 +159,11 @@ func RememberClaudeToolUse(c *gin.Context, model string, channel int, id string)
 // Only the active tool round can affect routing. Parallel calls emitted in
 // the same assistant response share their issuing channel.
 func claudeReturnedToolID(history []ojson.Result) string {
-	if len(history) < 2 {
+	ids, paired := activeClaudeResults(history)
+	if !paired {
 		return ""
 	}
-	assistant, user := history[len(history)-2], history[len(history)-1]
-	if assistant.Get("role").Str != "assistant" || user.Get("role").Str != "user" {
-		return ""
-	}
-	issued := make(map[string]bool)
-	for _, block := range assistant.Get("content").Array() {
-		id := block.Get("id").Str
-		if block.Get("type").Str == "tool_use" && id != "" && len(id) <= 512 {
-			issued[id] = true
-		}
-	}
-	for _, block := range user.Get("content").Array() {
-		id := block.Get("tool_use_id").Str
-		if block.Get("type").Str == "tool_result" && issued[id] {
-			return id
-		}
-	}
-	return ""
+	return ids[0]
 }
 
 func knownClaudeSignature(c *gin.Context, model, group string, messages []ojson.Result) (int, bool) {
@@ -199,6 +187,9 @@ func knownClaudeSignature(c *gin.Context, model, group string, messages []ojson.
 				state.SessionMode = "strict"
 				state.SessionModeSource = "session_rule"
 				state.RuleName = claudeSignatureRule
+				if r := claudeRoute(c); r != nil {
+					channel = r.bind(c, key, channel, messages)
+				}
 				setChannelAffinityContext(c, channelAffinityMeta{CacheKey: channelAffinityCacheNamespace + ":" + key, TTLSeconds: 3600, RuleName: claudeSignatureRule, SkipRetry: true, KeySourceType: "thinking_signature_sha256", UsingGroup: group, ModelName: model, RequestPath: c.Request.URL.Path, KeyFingerprint: affinityFingerprint(key)})
 				return channel, true
 			}
