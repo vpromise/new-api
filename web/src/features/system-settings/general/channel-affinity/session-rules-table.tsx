@@ -50,8 +50,12 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import { policyLabel } from '../../request-policies/policy-label'
-import { usesJsonPath } from './types'
-import type { AffinityRule, CacheStats, SessionMode } from './types'
+import {
+  usesJsonPath,
+  type AffinityRule,
+  type CacheStats,
+  type SessionMode,
+} from './types'
 
 interface SessionRulesTableProps {
   rules: AffinityRule[]

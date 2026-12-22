@@ -47,8 +47,12 @@ import { Textarea } from '@/components/ui/textarea'
 import { SettingsSwitchField } from '../../components/settings-form-layout'
 import { policyLabel } from '../../request-policies/policy-label'
 import { RULE_TEMPLATES } from './constants'
-import { usesJsonPath } from './types'
-import type { AffinityRule, KeySource, SessionMode } from './types'
+import {
+  usesJsonPath,
+  type AffinityRule,
+  type KeySource,
+  type SessionMode,
+} from './types'
 
 type KeySourceRow = KeySource & {
   rowId: string
@@ -100,8 +104,9 @@ function normalizeStringList(text: string): string[] {
 
 function normalizeKeySource(src: Partial<KeySource>): KeySource {
   const type = (src?.type || 'gjson') as KeySource['type']
-  if (usesJsonPath(type))
+  if (usesJsonPath(type)) {
     return { ...src, type, key: '', path: src?.path || '' }
+  }
   return { ...src, type, key: src?.key || '', path: '' }
 }
 
