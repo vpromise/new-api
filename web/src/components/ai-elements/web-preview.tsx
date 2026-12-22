@@ -24,7 +24,6 @@ import {
   createContext,
   type ReactNode,
   useContext,
-  useEffect,
   useState,
 } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -163,15 +162,11 @@ export const WebPreviewUrl = ({
 }: WebPreviewUrlProps) => {
   const { t } = useTranslation()
   const { url, setUrl } = useWebPreview()
-  const [inputValue, setInputValue] = useState(url)
-
-  // Sync input value with context URL when it changes externally
-  useEffect(() => {
-    setInputValue(url)
-  }, [url])
+  const [draft, setDraft] = useState({ url, text: url })
+  if (draft.url !== url) setDraft({ url, text: url })
 
   const handleChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    setInputValue(event.target.value)
+    setDraft({ url, text: event.target.value })
     onChange?.(event)
   }
 
@@ -189,13 +184,16 @@ export const WebPreviewUrl = ({
       onChange={onChange ?? handleChange}
       onKeyDown={handleKeyDown}
       placeholder={t('Enter URL...')}
-      value={value ?? inputValue}
+      value={value ?? draft.text}
       {...props}
     />
   )
 }
 
-export type WebPreviewBodyProps = ComponentProps<'iframe'> & {
+export type WebPreviewBodyProps = Omit<
+  ComponentProps<'iframe'>,
+  'sandbox' | 'referrerPolicy'
+> & {
   loading?: ReactNode
 }
 
@@ -212,10 +210,11 @@ export const WebPreviewBody = ({
     <div className='flex-1'>
       <iframe
         className={cn('size-full', className)}
-        sandbox='allow-scripts allow-same-origin allow-forms allow-popups allow-presentation'
         src={(src ?? url) || undefined}
         title={t('Preview')}
         {...props}
+        sandbox='allow-scripts allow-forms allow-popups allow-presentation'
+        referrerPolicy='no-referrer'
       />
       {loading}
     </div>
@@ -238,6 +237,7 @@ export const WebPreviewConsole = ({
 }: WebPreviewConsoleProps) => {
   const { t } = useTranslation()
   const { consoleOpen, setConsoleOpen } = useWebPreview()
+  const occurrences = new Map<string, number>()
 
   return (
     <Collapsible
@@ -272,22 +272,31 @@ export const WebPreviewConsole = ({
           {logs.length === 0 ? (
             <p className='text-muted-foreground'>{t('No console output')}</p>
           ) : (
-            logs.map((log, index) => (
-              <div
-                className={cn(
-                  'text-xs',
-                  log.level === 'error' && 'text-destructive',
-                  log.level === 'warn' && 'text-warning',
-                  log.level === 'log' && 'text-foreground'
-                )}
-                key={`${log.timestamp.getTime()}-${index}`}
-              >
-                <span className='text-muted-foreground'>
-                  {dayjs(log.timestamp).format('HH:mm:ss')}
-                </span>{' '}
-                {log.message}
-              </div>
-            ))
+            logs.map((log) => {
+              const key = JSON.stringify([
+                log.timestamp.getTime(),
+                log.level,
+                log.message,
+              ])
+              const occurrence = occurrences.get(key) ?? 0
+              occurrences.set(key, occurrence + 1)
+              return (
+                <div
+                  className={cn(
+                    'text-xs',
+                    log.level === 'error' && 'text-destructive',
+                    log.level === 'warn' && 'text-warning',
+                    log.level === 'log' && 'text-foreground'
+                  )}
+                  key={`${key}-${occurrence}`}
+                >
+                  <span className='text-muted-foreground'>
+                    {dayjs(log.timestamp).format('HH:mm:ss')}
+                  </span>{' '}
+                  {log.message}
+                </div>
+              )
+            })
           )}
           {children}
         </div>

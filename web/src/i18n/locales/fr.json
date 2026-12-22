@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Coût en {{currency}} par requête, quel que soit le nombre de tokens utilisés.",
     "Cost in USD per request, regardless of tokens used.": "Coût en USD par requête, quel que soit le nombre de jetons utilisés.",
     "Cost Tracking": "Suivi des coûts",
+    "Could not read the attachment. Please try again.": "Impossible de lire la pièce jointe. Veuillez réessayer.",
     "Could not download from this address. Download the file yourself and paste its code below.": "Impossible de télécharger depuis cette adresse. Téléchargez le fichier vous-même et collez son code ci-dessous.",
     "Could not download the plugin code. Try again later.": "Impossible de télécharger le code du plugin. Réessayez plus tard.",
     "Could not load the changelog": "Impossible de charger le journal",

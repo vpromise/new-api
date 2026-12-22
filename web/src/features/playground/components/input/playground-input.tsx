@@ -89,7 +89,7 @@ export function PlaygroundInput({
 
     if (!submittableText) return
     onSubmit(submittableText)
-    setText('')
+    setText((current) => (current === submittableText ? '' : current))
   }
 
   return (

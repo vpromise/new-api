@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "每次請求的費用（{{currency}}），與 Token 用量無關。",
     "Cost in USD per request, regardless of tokens used.": "每請求的美元費用，不考慮使用的令牌數。",
     "Cost Tracking": "成本追蹤",
+    "Could not read the attachment. Please try again.": "無法讀取附件，請重試。",
     "Could not download from this address. Download the file yourself and paste its code below.": "無法從此位址下載。請自行下載檔案，再將程式碼貼到下方。",
     "Could not download the plugin code. Try again later.": "無法下載外掛程式碼，請稍後重試。",
     "Could not load the changelog": "無法載入更新日誌",

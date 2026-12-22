@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "トークン使用量に関係なく、リクエストごとにかかる料金（{{currency}}）。",
     "Cost in USD per request, regardless of tokens used.": "使用されたトークンに関係なく、リクエストあたりのUSDでのコスト。",
     "Cost Tracking": "コスト追跡",
+    "Could not read the attachment. Please try again.": "添付ファイルを読み込めませんでした。もう一度お試しください。",
     "Could not download from this address. Download the file yourself and paste its code below.": "このアドレスからダウンロードできませんでした。ファイルを自分でダウンロードし、コードを下に貼り付けてください。",
     "Could not download the plugin code. Try again later.": "プラグインのコードをダウンロードできませんでした。しばらくしてから再試行してください。",
     "Could not load the changelog": "変更履歴を読み込めません",

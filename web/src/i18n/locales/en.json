@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Cost in {{currency}} per request, regardless of tokens used.",
     "Cost in USD per request, regardless of tokens used.": "Cost in USD per request, regardless of tokens used.",
     "Cost Tracking": "Cost Tracking",
+    "Could not read the attachment. Please try again.": "Could not read the attachment. Please try again.",
     "Could not download from this address. Download the file yourself and paste its code below.": "Could not download from this address. Download the file yourself and paste its code below.",
     "Could not download the plugin code. Try again later.": "Could not download the plugin code. Try again later.",
     "Could not load the changelog": "Could not load the changelog",

@@ -25,6 +25,7 @@ import { useReducedMotion } from 'motion/react'
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -129,6 +130,15 @@ type DragPoint = {
   commit: boolean
 }
 
+function prepareDragSlots(slots: DragSlot[]) {
+  for (const slot of slots) {
+    slot.element.style.willChange = 'transform'
+    if (slot.element.tagName !== 'TR') {
+      slot.element.style.minHeight = `${slot.rect.height}px`
+    }
+  }
+}
+
 /** The gesture keeps React rows and DOM order fixed. Only transforms change. */
 export function useChannelPriorityDrag(options: DragOptions) {
   const root = useRef<HTMLDivElement>(null)
@@ -140,7 +150,9 @@ export function useChannelPriorityDrag(options: DragOptions) {
   const landing = useRef<AnimationPlaybackControls | null>(null)
   const animations = useRef(new Map<HTMLElement, AnimationPlaybackControls>())
   const latest = useRef(options)
-  latest.current = options
+  useLayoutEffect(() => {
+    latest.current = options
+  }, [options])
   const reduced = useReducedMotion()
   const transition = useMemo(
     () =>
@@ -334,7 +346,7 @@ export function useChannelPriorityDrag(options: DragOptions) {
   )
 
   const tick = useCallback(
-    (time: number) => {
+    function step(time: number) {
       frame.current = undefined
       const current = point.current
       if (!current || !root.current) return
@@ -480,12 +492,7 @@ export function useChannelPriorityDrag(options: DragOptions) {
         setFeedbackContainer(feedback)
         current.overlay = overlay
         current.clone = ghost
-        for (const slot of current.slots) {
-          slot.element.style.willChange = 'transform'
-          if (slot.element.tagName !== 'TR') {
-            slot.element.style.minHeight = `${slot.rect.height}px`
-          }
-        }
+        prepareDragSlots(current.slots)
         current.source.style.opacity = '0.2'
         current.source.style.outline = '2px dashed var(--primary)'
         root.current.dataset.priorityDragging = 'true'
@@ -616,7 +623,7 @@ export function useChannelPriorityDrag(options: DragOptions) {
       }
       // Idle pointers do not run a perpetual frame loop. Continue only to scroll.
       if (current.scroller.scrollTop !== scrollBefore) {
-        frame.current = requestAnimationFrame(tick)
+        frame.current = requestAnimationFrame(step)
       }
     },
     [preview]

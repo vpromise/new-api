@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Chi phí mỗi yêu cầu bằng {{currency}}, không phụ thuộc số token sử dụng.",
     "Cost in USD per request, regardless of tokens used.": "Chi phí bằng USD cho mỗi yêu cầu, bất kể số lượng token được sử dụng.",
     "Cost Tracking": "Theo dõi chi phí",
+    "Could not read the attachment. Please try again.": "Không thể đọc tệp đính kèm. Vui lòng thử lại.",
     "Could not download from this address. Download the file yourself and paste its code below.": "Không thể tải từ địa chỉ này. Hãy tự tải tệp về và dán mã vào bên dưới.",
     "Could not download the plugin code. Try again later.": "Không thể tải mã plugin. Hãy thử lại sau.",
     "Could not load the changelog": "Không thể tải nhật ký thay đổi",

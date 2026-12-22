@@ -1742,6 +1742,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Стоимость запроса в {{currency}}, независимо от числа токенов.",
     "Cost in USD per request, regardless of tokens used.": "Стоимость в долларах США за запрос, независимо от использованных токенов.",
     "Cost Tracking": "Отслеживание затрат",
+    "Could not read the attachment. Please try again.": "Не удалось прочитать вложение. Повторите попытку.",
     "Could not download from this address. Download the file yourself and paste its code below.": "Не удалось скачать по этому адресу. Скачайте файл сами и вставьте его код ниже.",
     "Could not download the plugin code. Try again later.": "Не удалось скачать код плагина. Повторите попытку позже.",
     "Could not load the changelog": "Не удалось загрузить историю изменений",

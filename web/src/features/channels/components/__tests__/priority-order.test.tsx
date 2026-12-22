@@ -539,6 +539,31 @@ test('a card alone on the last grid row still uses horizontal edge targets', asy
   ])
 })
 
+test('dragging near the bottom edge continues scrolling until cancellation', async () => {
+  await mount('table')
+  pointerGeometry()
+  const scope = screen.getByRole('region', { name: 'Channels' })
+  scope.style.overflowY = 'auto'
+  fireEvent.pointerDown(
+    screen.getByRole('button', { name: 'Reorder channel 3' }),
+    {
+      pointerId: 1,
+      button: 0,
+      clientX: 20,
+      clientY: 250,
+    }
+  )
+  fireEvent.pointerMove(scope, { pointerId: 1, clientX: 20, clientY: 795 })
+  await waitFor(() => expect(scope.scrollTop).toBeGreaterThan(0))
+  const first = scope.scrollTop
+  await waitFor(() => expect(scope.scrollTop).toBeGreaterThan(first))
+  fireEvent.pointerCancel(scope, { pointerId: 1 })
+  const stopped = scope.scrollTop
+  await new Promise(requestAnimationFrame)
+  expect(scope.scrollTop).toBe(stopped)
+  expect(requests.filter((request) => !request.preview)).toEqual([])
+})
+
 test('a quick card pointer drag saves even when released before an animation frame', async () => {
   await mount()
   pointerGeometry()
