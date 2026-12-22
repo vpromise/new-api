@@ -197,3 +197,20 @@ func TestClaudeUpstreamErrorWithHeaderOnlyRequestID(t *testing.T) {
 		require.JSONEq(t, `{"request_id":"req_transport","type":"error","error":{"type":"invalid_request_error","message":"fixture","error_type":"detail"},"metadata":{"field":"cache_control"}}`, string(ClaudeUpstreamErrorBody(rejection, nil, "")))
 	}
 }
+
+func TestClaudeNativeErrorFiltersNetworkDetails(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	for _, body := range []string{
+		`{"type":"error","request_id":"req_transport","error":{"type":"api_error","message":"lookup backend.invalid: no such host"}}`,
+		`{"type":"error","request_id":"req_transport","error":{"type":"api_error","message":"failed","metadata":{"host":"backend.invalid","port":443}}}`,
+	} {
+		apiErr := ParseClaudeChannelError(c, []byte(body), http.StatusBadGateway, nil)
+		require.NotNil(t, apiErr)
+		require.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+		require.Equal(t, "req_transport", ClaudeUpstreamRequestID(apiErr))
+		require.NotContains(t, apiErr.Error(), "backend.invalid")
+		require.NotContains(t, apiErr.ToClaudeError().Message, "backend.invalid")
+		require.NotContains(t, string(ClaudeUpstreamErrorBody(apiErr, nil, "")), "backend.invalid")
+	}
+}

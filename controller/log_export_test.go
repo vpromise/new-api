@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,12 +110,16 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
 			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
-			if tc.kind == "clickhouse" {
-				t.Setenv("LOG_SQL_DSN", isolatedDSN)
-				require.NoError(t, model.InitLogDB())
-			} else {
-				require.NoError(t, db.AutoMigrate(&model.Log{}))
+			if tc.kind == "sqlite" {
+				previousPath := common.SQLitePath
+				t.Cleanup(func() { common.SQLitePath = previousPath })
+				common.SQLitePath, isolatedDSN = isolatedDSN, "local"
 			}
+			t.Setenv("LOG_SQL_DSN", isolatedDSN)
+			require.NoError(t, model.InitLogDB())
+			pool, err := model.LOG_DB.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = pool.Close() })
 			versionSQL := "SELECT version()"
 			if tc.kind == "sqlite" {
 				versionSQL = "SELECT sqlite_version()"
@@ -148,6 +154,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, true, all[3]["success"])
 
 			t.Run("usage statistics", verifyLogStatsUserScope)
+			t.Run("database outage", func(t *testing.T) {
+				verifyDatabaseOutageResponses(t, query)
+			})
 		})
 	}
 }
@@ -178,6 +187,45 @@ func verifyLogStatsUserScope(t *testing.T) {
 	admin := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, "username=usage%25")[0]
 	require.Equal(t, true, admin["success"])
 	assert.Equal(t, map[string]any{"quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
+}
+
+// Return the same transport error a driver reports during an outage, including
+// for the raw Rows path used by Scan. The other pool operations stay available.
+type unavailableQueryPool struct {
+	gorm.ConnPool
+	cause error
+}
+
+func (p unavailableQueryPool) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, p.cause
+}
+
+func verifyDatabaseOutageResponses(t *testing.T, query string) {
+	t.Helper()
+	mainDB, logDB := model.DB, model.LOG_DB
+	t.Cleanup(func() { model.DB, model.LOG_DB = mainDB, logDB })
+	outage := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 23, 47, 81), Port: 5900}, Err: os.ErrDeadlineExceeded}
+	unavailable := logDB.Session(&gorm.Session{Context: t.Context()})
+	unavailable.Statement.ConnPool = unavailableQueryPool{unavailable.Statement.ConnPool, outage}
+
+	const message = "Database error, please contact the administrator"
+	want := map[string]any{"success": false, "message": message, "message_key": message}
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		model.DB = unavailable
+		// The log query succeeds, then reading the channel names fails.
+		assert.Equal(t, want, callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query)[0])
+		assert.Equal(t, want, callLogHandler(t, GetUserQuotaDates, 1, common.RoleCommonUser, query)[0])
+		assert.Equal(t, want, callLogHandler(t, GetDashboardPerfMetricsSummary, 3, common.RoleAdminUser, query)[0])
+	}
+	model.DB, model.LOG_DB = mainDB, unavailable
+	assert.Equal(t, want, callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query)[0])
+	invalid := callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, "model_name=%25%25")[0]
+	assert.Equal(t, "The search pattern cannot contain consecutive % wildcards", invalid["message_key"])
+
+	var count int
+	err := unavailable.Raw("SELECT 1").Scan(&count).Error
+	require.ErrorIs(t, err, outage)
+	assert.EqualError(t, err, message)
 }
 
 func TestLogExportRules(t *testing.T) {

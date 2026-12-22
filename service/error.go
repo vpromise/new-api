@@ -26,7 +26,7 @@ import (
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
 	return &taskdto.MidjourneyResponse{
 		Code:        code,
-		Description: desc,
+		Description: common.PublicErrorText(desc),
 	}
 }
 
@@ -65,7 +65,7 @@ func MidjourneyErrorWithStatusCodeWrapper(code int, desc string, statusCode int)
 //}
 
 func ClaudeErrorWrapper(err error, code string, statusCode int) *dto.ClaudeErrorWithStatusCode {
-	text := err.Error()
+	text := common.PublicError(err).Error()
 	lowerText := strings.ToLower(text)
 	if !strings.HasPrefix(lowerText, "get file base64 from url") {
 		if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
@@ -164,11 +164,19 @@ func ParseClaudeChannelError(ctx context.Context, body []byte, status int, heade
 		if key != "" {
 			clean.Message = strings.ReplaceAll(clean.Message, key, "***")
 		}
-		clean.Message = common.MaskSensitiveInfo(clean.Message, addresses...)
-		if (key != "" && strings.Contains(clean.Type, key)) || common.MaskSensitiveInfo(clean.Type, addresses...) != clean.Type {
+		clean.Message = common.MaskSensitiveInfo(common.PublicErrorText(clean.Message), addresses...)
+		if (key != "" && strings.Contains(clean.Type, key)) || common.PublicErrorText(clean.Type) != clean.Type || common.MaskSensitiveInfo(clean.Type, addresses...) != clean.Type {
 			clean.Type = common.ClaudeProtocolErrorType(status)
 		}
-		if clean != original {
+		if clean != original || !safeClaudeUpstreamJSON(ojson.ParseBytes(body), addresses, key) {
+			// Discard unsafe metadata, retaining only a verified transport ID.
+			id := ClaudeUpstreamRequestID(apiErr)
+			if id != "" && (key == "" || !strings.Contains(id, key)) {
+				filtered, err := common.Marshal(gin.H{"type": "error", "error": clean, "request_id": id})
+				if err == nil {
+					return ParseClaudeUpstreamError(filtered, status)
+				}
+			}
 			return types.WithClaudeError(clean, status)
 		}
 		return apiErr
@@ -176,7 +184,7 @@ func ParseClaudeChannelError(ctx context.Context, body []byte, status int, heade
 	// The generic fallback can log unrecognized bodies verbatim. Check both
 	// their wire text and decoded JSON strings (including duplicate keys).
 	raw := string(body)
-	if (key != "" && strings.Contains(raw, key)) || common.MaskSensitiveInfo(raw, addresses...) != raw ||
+	if (key != "" && strings.Contains(raw, key)) || common.PublicErrorText(raw) != raw || common.MaskSensitiveInfo(raw, addresses...) != raw ||
 		(json.Valid(body) && !safeClaudeUpstreamJSON(ojson.ParseBytes(body), addresses, key)) {
 		return types.WithClaudeError(types.ClaudeError{
 			Type: common.ClaudeProtocolErrorType(status), Message: i18n.T(c, i18n.MsgRelayRedactedUpstreamStatus, map[string]any{"Status": status}),
@@ -217,7 +225,7 @@ func safeClaudeUpstreamJSON(value ojson.Result, upstreamURLs []string, channelKe
 	if value.Type == ojson.String {
 		text := value.String()
 		return (channelKey == "" || !strings.Contains(text, channelKey)) &&
-			common.MaskSensitiveInfo(text, upstreamURLs...) == text
+			common.PublicErrorText(text) == text && common.MaskSensitiveInfo(text, upstreamURLs...) == text
 	}
 	if !value.IsObject() && !value.IsArray() {
 		return true
@@ -225,6 +233,11 @@ func safeClaudeUpstreamJSON(value ojson.Result, upstreamURLs []string, channelKe
 	safe := true
 	// Inspect the wire members individually, including duplicate JSON keys.
 	value.ForEach(func(key, entry ojson.Result) bool {
+		switch strings.ToLower(key.Str) {
+		case "ip", "host", "hostname", "address", "port", "endpoint", "url":
+			safe = false
+			return false
+		}
 		safe = safeClaudeUpstreamJSON(key, upstreamURLs, channelKey) &&
 			safeClaudeUpstreamJSON(entry, upstreamURLs, channelKey)
 		return safe
@@ -353,12 +366,11 @@ func TaskErrorWrapperLocal(err error, code string, statusCode int) *taskdto.Task
 // TaskErrorWrapper masks the upstream addresses of the task channel in network
 // errors; see common.MaskSensitiveInfo.
 func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...string) *taskdto.TaskError {
-	text := err.Error()
-	lowerText := strings.ToLower(text)
+	text := common.PublicError(err).Error()
+	lowerText := strings.ToLower(err.Error())
 	if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
-		common.SysLog(common.LogText("error: %s", text))
-		//text = "请求上游地址失败"
 		text = common.MaskSensitiveInfo(text, upstreamURLs...)
+		common.SysLog(common.LogText("error: %s", text))
 	}
 	//避免暴露内部错误
 	taskError := &taskdto.TaskError{
@@ -378,7 +390,7 @@ func TaskErrorFromAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
 	}
 	return &taskdto.TaskError{
 		Code:       string(apiErr.GetErrorCode()),
-		Message:    apiErr.Err.Error(),
+		Message:    common.PublicError(apiErr.Err).Error(),
 		StatusCode: apiErr.StatusCode,
 		Error:      apiErr.Err,
 	}
